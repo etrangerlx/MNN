@@ -377,9 +377,23 @@ class LlmModel(PreTrainedModel):
                 model.talker = None
         if model_type == 'poi_qwen2_mtp':
             model.mtp = [model.mtp1, model.mtp2]
+        if model_type in ('qwen3_5', 'qwen3_5_moe', 'qwen3_5_text') and model.mtp is None:
+            # transformers ignores mtp.* weights for Qwen3.5; load them directly.
+            from safetensors.torch import load_file
+            mtp_state = {}
+            for fname in os.listdir(pretrained_model_name_or_path):
+                if fname.endswith('.safetensors'):
+                    sd = load_file(os.path.join(pretrained_model_name_or_path, fname), device='cpu')
+                    for key, value in sd.items():
+                        if key.startswith('mtp.'):
+                            mtp_state[key] = value
+            if mtp_state:
+                model.mtp = {'state': mtp_state}
         if model.mtp is not None:
             from utils.mtp import Mtp
-            model.mtp = Mtp.get_mtp(model_type)(model.mtp, model)
+            mtp_cls = Mtp.get_mtp(model_type)
+            if mtp_cls is not None:
+                model.mtp = mtp_cls(model.mtp, model)
 
         return model
 
@@ -563,8 +577,9 @@ class LlmModel(PreTrainedModel):
             if self.config.model_type == 'mimo':
                 final_layernorm = hidden_states # mimo
             hidden_states = self.final_layernorm(hidden_states)
-            if self.config.model_type == 'poi_qwen2_mtp':
-                final_layernorm = hidden_states # poi
+            # MTP draft expects post-final-norm hidden (RMSNorm), not pre-norm.
+            if self.config.model_type in ('poi_qwen2_mtp', 'qwen3_5', 'qwen3_5_moe', 'qwen3_5_text'):
+                final_layernorm = hidden_states
             hidden_states = hidden_states[:, logits_index_long:, :]
         logits = self.lm(hidden_states)
 
