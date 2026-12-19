@@ -10,6 +10,7 @@
 
 #include <limits>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 #include <algorithm>
 #include <atomic>
@@ -137,6 +138,36 @@ ErrorCode CPULinearAttention::onResize(const std::vector<Tensor*>& inputs, const
                 return OUT_OF_MEMORY;
             ::memset(mStateCache->mRecurrentState->host<int8_t>(), 0, batch * H * dk * dv * mBytes);
         }
+    }
+
+    // ─── Speculative-verify snapshots (STATIC), sized by the verify block length ───
+    // Only gated_delta_rule supports rollback; short_conv partial erase stays unsupported.
+    if (mMeta != nullptr && mMeta->spec_block > 0 && mAttentionType == "gated_delta_rule") {
+        const int specLen = mMeta->spec_block;
+        const int convStateBytes = batch * convDim * convStateSize * mBytes;
+        const int rnnBytes = batch * mNumVHeads * mHeadKDim * mHeadVDim * mBytes;
+        const int blockBytes = batch * convDim * specLen * mBytes;
+        const int decayBytes = batch * specLen * mNumVHeads * (int)sizeof(float);
+        bool snapOk = true;
+        auto ensureSnap = [&](std::shared_ptr<Tensor>& slot, int byteSize) {
+            if (slot != nullptr && slot->elementSize() >= byteSize) {
+                return;
+            }
+            slot.reset(Tensor::createDevice<int8_t>({byteSize}));
+            snapOk = backend()->onAcquireBuffer(slot.get(), Backend::STATIC);
+        };
+        ensureSnap(mStateCache->mSnapConvState, convStateBytes);
+        ensureSnap(mStateCache->mSnapRnnState, rnnBytes);
+        ensureSnap(mStateCache->mSnapRawQkv, blockBytes);
+        ensureSnap(mStateCache->mSnapConvOut, blockBytes);
+        ensureSnap(mStateCache->mSnapDecay, decayBytes);
+        ensureSnap(mStateCache->mSnapBeta, decayBytes);
+        if (!snapOk) {
+            return OUT_OF_MEMORY;
+        }
+        mStateCache->mSnapB = batch;
+        mStateCache->mSnapD = convDim;
+        mStateCache->mSnapConvStateSize = convStateSize;
     }
 
     // ─── Temporary buffers (DYNAMIC) ───
@@ -510,11 +541,21 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
     const bool loadingFromDisk =
         mMeta != nullptr && mMeta->file_flag == KVMeta::PendingRead && mMeta->file_name.size() > 0;
     // The recurrent state folds every past token, so it can only continue, reset, or be restored from disk.
+    // A partial erase is undoable for gated_delta_rule when a speculative snapshot exists:
+    // restore the pre-block state and replay the accepted prefix.
     if (mMeta != nullptr && mMeta->remove > 0 && (mMeta->previous != mMeta->remove || mMeta->n_reserve > 0) &&
         !loadingFromDisk) {
-        MNN_ERROR("CPULinearAttention: cannot erase part of the %zu-token history; reset all of it instead\n",
-                  mMeta->previous);
-        return NOT_SUPPORT;
+        const bool partialErase = (mMeta->previous != mMeta->remove) && (mMeta->n_reserve == 0);
+        // The rejected block's accepted-token count = its length minus the erased tail.
+        const size_t accepted = mStateCache->mSnapLen > 0 ? (size_t)mStateCache->mSnapLen - mMeta->remove : 0;
+        if (partialErase && mAttentionType == "gated_delta_rule" && mStateCache->mSnapLen > 0 &&
+            mMeta->remove <= (size_t)mStateCache->mSnapLen) {
+            speculativeRollback(accepted);
+        } else {
+            MNN_ERROR("CPULinearAttention: cannot erase part of the %zu-token history; reset all of it instead\n",
+                      mMeta->previous);
+            return NOT_SUPPORT;
+        }
     }
     // Checked here rather than in onResize, which is skipped when shapes are unchanged.
     const bool resetHistory = mMeta == nullptr ? seqLen > 1 : mMeta->previous == mMeta->remove;
@@ -525,6 +566,7 @@ ErrorCode CPULinearAttention::onExecute(const std::vector<Tensor*>& inputs, cons
         if (mStateCache->mRecurrentState.get() != nullptr) {
             ::memset(mStateCache->mRecurrentState->host<int8_t>(), 0, mStateCache->mRecurrentState->elementSize());
         }
+        mStateCache->mSnapLen = 0; // a full reset invalidates any stale speculative snapshot
     }
 
     // Capture layer_index once per prefix-cache session (chunk 1, marked by
@@ -676,6 +718,7 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
     int B = 0, D = 0, L = 0;
     _linearAttentionDims(qkvTensor, B, D, L);
 
+
     // Decode fast path: L=1, skip decay buffer, stride=1 contiguous access
     if (L == 1) {
         gated_delta_rule_decode(inputs, outputs);
@@ -728,6 +771,23 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
     int8_t* convPadded = mConvPadded->host<int8_t>();
     int8_t* convOut = mConvOut->host<int8_t>();
     int8_t* convStatePtr = mStateCache->mConvState->host<int8_t>();
+
+    // Speculative-verify capture (pre-block): snapshot conv/recurrent state and the
+    // block's raw qkv (already unpacked to channel-major) for later rollback replay.
+    const bool specCapture = (mMeta != nullptr && mMeta->spec_block > 0 && mMeta->spec_block == L &&
+                              mStateCache->mSnapConvState != nullptr && mStateCache->mSnapRawQkv != nullptr &&
+                              mStateCache->mSnapRnnState != nullptr);
+    // Verify blocks must bit-match the L=1 decode path token-by-token: MNNSiLu's
+    // vectorized approximation drifts from decode's scalar SiLU, and int8 dynamic
+    // quantization downstream amplifies even 1-ulp noise into token divergence.
+    const bool mirrorDecodeSiLu = bytes == 4 && mMeta != nullptr && mMeta->spec_block > 0;
+    if (specCapture) {
+        ::memcpy(mStateCache->mSnapConvState->host<int8_t>(), convStatePtr, B * D * convStateSize * bytes);
+        ::memcpy(mStateCache->mSnapRnnState->host<int8_t>(), mStateCache->mRecurrentState->host<int8_t>(),
+                 B * H * d_k * d_v * bytes);
+        ::memcpy(mStateCache->mSnapRawQkv->host<int8_t>(), qkvPtr, B * D * L * bytes);
+        mStateCache->mSnapLen = L;
+    }
 
     // ─── Step 1: Depthwise Conv1D + SiLU (multi-threaded across B×D channels) ───
     const int totalLen = convStateSize + L;
@@ -835,26 +895,45 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
                         fPadded[l] = sum;
                     }
                 }
-                MNNSiLu((float*)out, fPadded, L);
+                if (mirrorDecodeSiLu) {
+                    // Bit-mirror decode's doConvChannel SiLU (mul by reciprocal).
+                    for (int l = 0; l < L; ++l) {
+                        const float s = fPadded[l];
+                        const float sigmoidVal = 1.0f / (1.0f + expf(-s));
+                        ((float*)out)[l] = s * sigmoidVal;
+                    }
+                } else {
+                    MNNSiLu((float*)out, fPadded, L);
+                }
             }
         }
     }
     MNN_CONCURRENCY_END();
 
     // ─── Step 1.5: Batch exp(gate) ───
-    // Decay buffer is always fp32. Convert gate to fp32 if needed, then MNNExp.
+    // Decay buffer is always fp32. Use scalar expf to bit-match the decode
+    // path (MNNExp's vectorized approximation drifts from decode's expf).
     float* decayPtr = mDecayBuf->host<float>();
     const int gateTotalSize = B * L * H;
-    if (bytes == 4 && !gateC4) {
-        float expOffset[4] = {1.0f, 0.0f, 0.0f, 0.0f};
-        MNNExp(decayPtr, (const float*)gatePtr, expOffset, gateTotalSize);
-    } else {
-        // Packed input and fp16 both use scalar reads. Gate is small: B*L*H.
+    {
         for (int b = 0; b < B; ++b) {
             for (int l = 0; l < L; ++l) {
                 for (int h = 0; h < H; ++h) {
                     decayPtr[(b * L + l) * H + h] =
                         expf(_readTokenChannel(gatePtr, gateC4, b, l, h, B, L, H, bytes, pack));
+                }
+            }
+        }
+    }
+
+    if (specCapture) {
+        ::memcpy(mStateCache->mSnapConvOut->host<int8_t>(), convOut, B * D * L * bytes);
+        ::memcpy(mStateCache->mSnapDecay->host<int8_t>(), decayPtr, B * L * H * (int)sizeof(float));
+        float* snapBeta = mStateCache->mSnapBeta->host<float>();
+        for (int b = 0; b < B; ++b) {
+            for (int l = 0; l < L; ++l) {
+                for (int h = 0; h < H; ++h) {
+                    snapBeta[(b * L + l) * H + h] = _readTokenChannel(betaPtr, betaC4, b, l, h, B, L, H, bytes, pack);
                 }
             }
         }
@@ -878,6 +957,9 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
         int8_t* q_local = tBuf;
         int8_t* k_local = tBuf + d_k * bytes;
         int8_t* v_local = tBuf + 2 * d_k * bytes;
+        // FP32 legacy recursion needs vPred + delta scratch after q/k/v.
+        int8_t* vPred_local = tBuf + (2 * d_k + d_v) * bytes;
+        int8_t* delta_local = tBuf + (2 * d_k + 2 * d_v) * bytes;
 
         for (int idx = (int)tId; idx < totalHeads; idx += threadNum) {
             int b = idx / H;
@@ -943,8 +1025,27 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
 
                 // out_t is written; state S is updated in-place.
                 int8_t* o_t = computeOutputPtr + ((b * L + t) * H * d_v + h * d_v) * bytes;
-                gcore->MNNFusedGatedDelta((float*)state, (float*)k_local, (float*)q_local, (float*)v_local, (float*)o_t,
-                                          decay, beta_t, kq, d_k, d_v);
+                if (bytes == 4 && getenv("MTP_LA_FORCE_FUSED") == nullptr) {
+                    // FP32: mirror the decode legacy two-call path so that the
+                    // block and decode recurrences are bit-identical (the fused
+                    // kernel reorders fp ops and drifts from decode).
+                    // Pass 1: out_k = S^T @ k -> vPred_local, out_q = S^T @ q -> o_t.
+                    gcore->MNNDualMatVec((float*)state, (float*)k_local, (float*)q_local, (float*)vPred_local,
+                                         (float*)o_t, d_k, d_v);
+                    // Analytic correction, identical to decode:
+                    //   delta = beta * (v - decay * vPred);  out = decay * out_q + kq * delta.
+                    for (int j = 0; j < d_v; ++j) {
+                        const float vPredVal = ((float*)vPred_local)[j];
+                        const float vv = ((float*)v_local)[j];
+                        const float deltaVal = beta_t * (vv - decay * vPredVal);
+                        ((float*)delta_local)[j] = deltaVal;
+                        ((float*)o_t)[j] = decay * ((float*)o_t)[j] + kq * deltaVal;
+                    }
+                    gcore->MNNDecayRankOneUpdate((float*)state, (float*)k_local, (float*)delta_local, decay, d_k, d_v);
+                } else {
+                    gcore->MNNFusedGatedDelta((float*)state, (float*)k_local, (float*)q_local, (float*)v_local, (float*)o_t,
+                                              decay, beta_t, kq, d_k, d_v);
+                }
             } // end timestep
         } // end head
     }
@@ -953,6 +1054,137 @@ void CPULinearAttention::gated_delta_rule_mnn(const std::vector<Tensor*>& inputs
         int offsets[2] = {d_v, tokenCount * H};
         core->MNNPackCUnitTranspose(reinterpret_cast<float*>(outPtr), reinterpret_cast<const float*>(computeOutputPtr),
                                     tokenCount * H, d_v, offsets);
+    }
+}
+
+void CPULinearAttention::speculativeRollback(size_t acceptedTokens) {
+    auto* sc = mStateCache.get();
+    const int L = sc->mSnapLen;
+    sc->mSnapLen = 0; // consume the snapshot; onExecute re-captures for the next block
+    if (L <= 0) {
+        return;
+    }
+    const int B = sc->mSnapB, D = sc->mSnapD, convStateSize = sc->mSnapConvStateSize;
+    const int d_k = mHeadKDim, d_v = mHeadVDim;
+    const int H_k = mNumKHeads, H = mNumVHeads;
+    const int bytes = mBytes;
+    const int key_dim = H_k * d_k;
+    const int gqa_factor = (H > H_k) ? (H / H_k) : 1;
+    const size_t accepted = std::min(acceptedTokens, (size_t)L);
+
+    // Restore the recurrent state to its pre-block value.
+    const int rnnBytes = B * H * d_k * d_v * bytes;
+    ::memcpy(sc->mRecurrentState->host<int8_t>(), sc->mSnapRnnState->host<int8_t>(), rnnBytes);
+
+    // Roll the conv state back to the accepted prefix. The block's effective window is
+    // [snapConvState | snapRawQkv]; after `accepted` tokens the state is the last
+    // convStateSize entries, i.e. window[accepted .. accepted + convStateSize).
+    {
+        const int8_t* snapState = sc->mSnapConvState->host<int8_t>();
+        const int8_t* snapQkv = sc->mSnapRawQkv->host<int8_t>();
+        int8_t* convState = sc->mConvState->host<int8_t>();
+        for (int idx = 0; idx < B * D; ++idx) {
+            for (int k = 0; k < convStateSize; ++k) {
+                const int winIdx = (int)accepted + k;
+                const int8_t* src = (winIdx < convStateSize)
+                                        ? snapState + ((size_t)idx * convStateSize + winIdx) * bytes
+                                        : snapQkv + ((size_t)idx * L + (winIdx - convStateSize)) * bytes;
+                ::memcpy(convState + ((size_t)idx * convStateSize + k) * bytes, src, bytes);
+            }
+        }
+    }
+
+
+    if (accepted == 0) {
+        return; // every draft rejected: the state restore above is complete
+    }
+
+    // Replay the accepted prefix through the recurrence, mirroring Steps 2-5 of
+    // gated_delta_rule_mnn so the restored state matches a fresh L=accepted run.
+    const auto gcore = static_cast<CPUBackend*>(backend())->functions();
+    const float qScale = 1.0f / sqrtf((float)d_k);
+    const bool useL2Norm = mUseQKL2Norm;
+    const int8_t* snapConvOut = sc->mSnapConvOut->host<int8_t>();
+    const float* snapDecay = sc->mSnapDecay->host<float>();
+    const float* snapBeta = sc->mSnapBeta->host<float>();
+    int8_t* rnnStatePtr = sc->mRecurrentState->host<int8_t>();
+
+    std::vector<int8_t> qLocal(d_k * bytes), kLocal(d_k * bytes), vLocal(d_v * bytes), outScratch(d_v * bytes);
+    std::vector<int8_t> vPred(d_v * bytes), deltaBuf(d_v * bytes);
+    for (int idx = 0; idx < B * H; ++idx) {
+        const int b = idx / H;
+        const int h = idx % H;
+        const int k_head = h / gqa_factor;
+        int8_t* state = rnnStatePtr + idx * d_k * d_v * bytes;
+        const int8_t* convBase = snapConvOut + b * D * L * bytes;
+        const int8_t* qBase = convBase + k_head * d_k * L * bytes;
+        const int8_t* kBase = convBase + (key_dim + k_head * d_k) * L * bytes;
+        const int8_t* vBase = convBase + (2 * key_dim + h * d_v) * L * bytes;
+
+        for (int t = 0; t < (int)accepted; ++t) {
+            for (int i = 0; i < d_k; ++i) {
+                _writeElement(qLocal.data(), i, _readElement(qBase, i * L + t, bytes), bytes);
+                _writeElement(kLocal.data(), i, _readElement(kBase, i * L + t, bytes), bytes);
+            }
+            for (int i = 0; i < d_v; ++i) {
+                _writeElement(vLocal.data(), i, _readElement(vBase, i * L + t, bytes), bytes);
+            }
+
+            float kq = 0.0f;
+            if (bytes == 4) {
+                kq = gcore->MNNNormalizeQKAndDot(reinterpret_cast<float*>(qLocal.data()),
+                                                 reinterpret_cast<float*>(kLocal.data()), qScale, useL2Norm, d_k);
+            } else if (useL2Norm) {
+                const float eps = 1e-6f;
+                float qSumSq = 0.0f, kSumSq = 0.0f;
+                for (int i = 0; i < d_k; ++i) {
+                    const float qi = _readElement(qLocal.data(), i, bytes);
+                    const float ki = _readElement(kLocal.data(), i, bytes);
+                    qSumSq += qi * qi;
+                    kSumSq += ki * ki;
+                }
+                const float qNormScale = qScale / sqrtf(qSumSq + eps);
+                const float kInvNorm = 1.0f / sqrtf(kSumSq + eps);
+                for (int i = 0; i < d_k; ++i) {
+                    _writeElement(qLocal.data(), i, _readElement(qLocal.data(), i, bytes) * qNormScale, bytes);
+                    _writeElement(kLocal.data(), i, _readElement(kLocal.data(), i, bytes) * kInvNorm, bytes);
+                }
+            } else {
+                for (int i = 0; i < d_k; ++i) {
+                    _writeElement(qLocal.data(), i, _readElement(qLocal.data(), i, bytes) * qScale, bytes);
+                }
+            }
+
+            const float decay = snapDecay[b * L * H + t * H + h];
+            const float beta_t = snapBeta[b * L * H + t * H + h];
+            if (bytes != 4) {
+                for (int i = 0; i < d_k; ++i) {
+                    kq += _readElement(kLocal.data(), i, bytes) * _readElement(qLocal.data(), i, bytes);
+                }
+            }
+            // Output is discarded; only the in-place state update matters.
+            // Mirror decode's kernel selection: fp32 uses the legacy two-call
+            // path, fp16 the fused kernel — replay must match decode bit-for-bit.
+            const bool useFusedFp16 = bytes == 2 && gcore->MNNFusedGatedDelta != nullptr;
+            if (useFusedFp16) {
+                gcore->MNNFusedGatedDelta(reinterpret_cast<float*>(state), reinterpret_cast<float*>(kLocal.data()),
+                                          reinterpret_cast<float*>(qLocal.data()), reinterpret_cast<float*>(vLocal.data()),
+                                          reinterpret_cast<float*>(outScratch.data()), decay, beta_t, kq, d_k, d_v);
+            } else {
+                // Legacy path (fp32): only the state update matters here, so we
+                // need vPred = S^T @ k (out_k) to form delta; out_q is discarded.
+                gcore->MNNDualMatVec(reinterpret_cast<const float*>(state), reinterpret_cast<const float*>(kLocal.data()),
+                                     reinterpret_cast<const float*>(qLocal.data()), reinterpret_cast<float*>(vPred.data()),
+                                     reinterpret_cast<float*>(outScratch.data()), d_k, d_v);
+                for (int j = 0; j < d_v; ++j) {
+                    const float vPredVal = decay * _readElement(vPred.data(), j, bytes);
+                    const float vVal = _readElement(vLocal.data(), j, bytes);
+                    _writeElement(deltaBuf.data(), j, beta_t * (vVal - vPredVal), bytes);
+                }
+                gcore->MNNDecayRankOneUpdate(reinterpret_cast<float*>(state), reinterpret_cast<const float*>(kLocal.data()),
+                                             reinterpret_cast<const float*>(deltaBuf.data()), decay, d_k, d_v);
+            }
+        }
     }
 }
 
@@ -1144,6 +1376,7 @@ void CPULinearAttention::gated_delta_rule_decode(const std::vector<Tensor*>& inp
                 // ── Gated Delta Rule ──
                 const float decay = expf(_readTokenChannel(gatePtr, gateC4, b, 0, hh, B, 1, H, bytes, pack));
                 const float beta_t = _readTokenChannel(betaPtr, betaC4, b, 0, hh, B, 1, H, bytes, pack);
+
 
                 if (useFusedFp16) {
                     // Fused: out_k/out_q + analytic correction + S update in one pass.

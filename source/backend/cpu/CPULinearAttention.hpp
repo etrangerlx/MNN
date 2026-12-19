@@ -29,6 +29,21 @@ struct StateCache {
     // would drift past Full Attention layers and cause SIGBUS in hybrid models.
     // Sentinel -1 = not captured.
     int mPrefixLayerIndex = -1;
+
+    // Speculative-verify snapshot: pre-block conv/recurrent state plus the block's
+    // qkv / convOut / decay / beta. A later partial erase (KVMeta::remove) restores
+    // the state and replays the accepted prefix, so rejected drafts never corrupt
+    // the recursion. mSnapLen > 0 marks a valid snapshot.
+    std::shared_ptr<Tensor> mSnapConvState; // [B, D, convStateSize]
+    std::shared_ptr<Tensor> mSnapRawQkv;    // [B, D, L] pre-block qkv input (channel-major)
+    std::shared_ptr<Tensor> mSnapRnnState;  // [B, H, d_k, d_v]
+    std::shared_ptr<Tensor> mSnapConvOut;   // [B, D, L] post-SiLU conv output
+    std::shared_ptr<Tensor> mSnapDecay;     // [B, L, H] fp32
+    std::shared_ptr<Tensor> mSnapBeta;      // [B, L, H] fp32
+    int mSnapLen = 0;           // captured block length (0 = no snapshot)
+    int mSnapB = 0;             // batch the snapshot was captured with
+    int mSnapD = 0;             // qkv channel dim
+    int mSnapConvStateSize = 0; // conv state window (kernel_size - 1)
 };
 
 class CPULinearAttention : public Execution {
@@ -73,6 +88,9 @@ private:
     std::shared_ptr<Tensor> mGateFoldBuf;        // Folded gate: [B*L*H]
     std::shared_ptr<Tensor> mBetaFoldBuf;        // Folded beta: [B*L*H]
     void applyGateFold(const std::vector<Tensor*>& inputs);
+    // Restore the pre-block snapshot and replay `acceptedTokens` steps of the
+    // gated delta rule so a partial KV erase (speculative rejection) is undoable.
+    void speculativeRollback(size_t acceptedTokens);
 };
 
 } // namespace MNN
