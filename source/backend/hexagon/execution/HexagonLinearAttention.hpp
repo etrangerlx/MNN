@@ -43,12 +43,20 @@ private:
         std::shared_ptr<Tensor> rnnState;
         std::shared_ptr<Tensor> gateConst;
         bool needZero = true; // freshly allocated memory is undefined
+        // Speculative-verify snapshots: pre-block state plus the block's token-major
+        // inputs, used to roll back rejected drafts (mirrors CPULinearAttention).
+        std::shared_ptr<Tensor> convSnap, rnnSnap, qkvSnap, gateSnap, betaSnap;
+        int snapLen = 0;
     };
 
     HexagonLinearAttention(Backend* backend, const DSPLinearAttnParam& param, std::vector<float> gateConst,
                            std::shared_ptr<State> state);
     ErrorCode onBuildCmd(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
                          std::vector<HexagonCommand>& dst) override;
+    // Restore the pre-verify state from the snapshot and replay `accepted` tokens through the
+    // L=1 decode path, mirroring CPULinearAttention::speculativeRollback.
+    ErrorCode specRollback(HexagonBackend* hexBackend, const std::vector<Tensor*>& inputs,
+                           const std::vector<Tensor*>& outputs, int accepted);
 
     DSPLinearAttnParam mParam;
     std::vector<float> mGateConstHost; // [coef[Hv], bias[Hv]] when gate_fold
