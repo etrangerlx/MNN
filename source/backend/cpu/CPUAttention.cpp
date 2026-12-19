@@ -471,7 +471,9 @@ ErrorCode CPUAttention::onExecute(const std::vector<Tensor*>& inputs, const std:
         // (0.6B decode kv512/1024/2048 t4: 0.084/0.145/0.296 -> 0.060/0.103/0.259 ms).
         const bool wideBlockKv = mValueQuantMode == KVQuantMode::None &&
                                  (mKeyQuantMode == KVQuantMode::None || mKeyQuantMode == KVQuantMode::Int8);
-        if (insertLen == 1 && wideBlockKv) {
+        // Speculative verify must bit-match the L=1 decode path: a 64-row block would
+        // split online-softmax reduction once t0's visible keys cross a block boundary.
+        if ((insertLen == 1 || (mMeta != nullptr && mMeta->spec_block > 0)) && wideBlockKv) {
             if (static_cast<CPUBackend*>(backend())->threadNumber() == 1) {
                 blockCap = MNN_FLASH_ATTENTION_BLOCK_DECODE;
             } else if (0 == (4 * MNN_FLASH_ATTENTION_BLOCK_SIZE) % hP && 0 == MNN_FLASH_ATTENTION_BLOCK_SIZE % mPack &&

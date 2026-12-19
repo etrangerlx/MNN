@@ -130,10 +130,6 @@ ErrorCode CPULayerNorm::onExecute(const std::vector<Tensor*>& inputs, const std:
             }
             return NO_ERROR;
         }
-        if (core->MNNNormPacked == nullptr) {
-            return NOT_SUPPORT;
-        }
-        // Packed-domain norm, fp32 and fp16 alike: no unpack/repack.
         auto inputFloat = reinterpret_cast<const float*>(inputPtr);
         auto outputFloat = reinterpret_cast<float*>(outputPtr);
         auto input1Float = reinterpret_cast<const float*>(input1Ptr);
@@ -142,9 +138,42 @@ ErrorCode CPULayerNorm::onExecute(const std::vector<Tensor*>& inputs, const std:
         // result. Plain form: outputs[0] is the normalized result and there is no sum.
         float* normOut = output1Float != nullptr ? output1Float : outputFloat;
         float* sumOut = output1Float != nullptr ? outputFloat : nullptr;
+        if (bytes == 4) {
+            // Gather rows and run the batch==1 MNNNorm: the packed kernel reduces in a
+            // different order, breaking bit-equality between block (speculative verify)
+            // and single-token (decode) forwards on identical hidden states.
+            const int pack = core->pack;
+            const size_t channelUnit = UP_DIV((size_t)channel, (size_t)pack);
+            const int rowThreads = ALIMIN(threadNumber, batch);
+            MNN_CONCURRENCY_BEGIN(tId, rowThreads) {
+                float* sumBuf = (float*)mTmpInputFloat.ptr() + (size_t)tId * channel;
+                float* normBuf = (float*)mTmpOutputFloat.ptr() + (size_t)tId * channel;
+                for (size_t n = tId; n < (size_t)batch; n += rowThreads) {
+                    for (size_t c = 0; c < (size_t)channel; ++c) {
+                        const size_t index = (c / pack * batch + n) * pack + c % pack;
+                        sumBuf[c] = input1Float != nullptr ? inputFloat[index] + input1Float[index]
+                                                           : inputFloat[index];
+                    }
+                    MNNNorm(normBuf, sumBuf, gamma, beta, mResource->mEpsilon, channel, mResource->mRMSNorm);
+                    for (size_t c = 0; c < channelUnit * pack; ++c) {
+                        const size_t index = (c / pack * batch + n) * pack + c % pack;
+                        normOut[index] = c < (size_t)channel ? normBuf[c] : 0.0f;
+                        if (sumOut != nullptr) {
+                            sumOut[index] = c < (size_t)channel ? sumBuf[c] : 0.0f;
+                        }
+                    }
+                }
+            }
+            MNN_CONCURRENCY_END();
+            return NO_ERROR;
+        }
+        if (core->MNNNormPacked == nullptr) {
+            return NOT_SUPPORT;
+        }
+        // Packed-domain norm for fp16: no unpack/repack.
         // The fp16 kernel and the pack-4 fp32 kernel both walk 4-token tiles; the
         // AVX2 / AVX512 fp32 kernels split per token.
-        const int tokenTile = (bytes == 4 && core->pack != 4) ? 1 : 4;
+        const int tokenTile = 4;
         const int packedThreadNumber = ALIMIN(threadNumber, UP_DIV(batch, tokenTile));
         MNN_CONCURRENCY_BEGIN(tId, packedThreadNumber) {
             core->MNNNormPacked(normOut, sumOut, inputFloat, input1Float, gamma, beta, mResource->mEpsilon, batch,
@@ -218,8 +247,9 @@ ErrorCode CPULayerNorm::onResize(const std::vector<Tensor*>& inputs, const std::
     auto threadNumber = ALIMIN(bn->threadNumber(), mOutterSize);
     auto buf = bn->getBufferAllocator();
 
+    // The C4 fp32 path normalizes per gathered row (see onExecute) and needs float temps too.
     const bool needFloatTemp = CPUBackend::getDataType(inputs[0]) == DataType_DT_INT8 ||
-                               inputs[0]->getType().bytes() == 1 || bn->functions()->bytes != 4;
+                               inputs[0]->getType().bytes() == 1 || bn->functions()->bytes != 4 || mLayoutC4;
     if (needFloatTemp) {
         int tmpSize = mLayoutC4 ? inputs[0]->length(1) : mInnerSize;
         int tmpThreadNumber = mLayoutC4 ? bn->threadNumber() : threadNumber;
