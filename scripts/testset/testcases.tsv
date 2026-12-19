@@ -1,0 +1,17 @@
+# MNN Qwen3.5-0.8B test cases: id <TAB> modality <TAB> image <TAB> prompt
+# modality: text | image. image is a file name under resource/images (empty for text).
+# Image prompts are wrapped as <img><abs image path></img> + prompt by the runner.
+fact_capital_en	text		What is the capital city of France? Answer with the city name only.
+fact_capital_cn	text		中国的首都是哪座城市？请只回答城市名。
+count_to_ten	text		Count from 1 to 10, separated by commas. Do not add anything else.
+math_add	text		What is 17 plus 25? Answer with the number only.
+logic_syllogism	text		If all roses are flowers and some flowers fade quickly, can we conclude that some roses fade quickly? Answer yes or no, then explain in one sentence.
+translate_en2cn	text		Translate "Good morning, how are you?" into Chinese. Output the translation only.
+poem_sea	text		Write a short poem about the sea.
+cn_greeting	text		你好，请用一句话介绍你自己。
+image_cat_describe	image	cat.jpg	Describe this image in one sentence.
+image_cat_count	image	cat.jpg	How many animals are in the picture? Answer with a number.
+image_cat_color	image	cat.jpg	What color is the animal in the picture? Answer with a color name.
+image_elephant_animals	image	TestMe.jpg	What animals can you see in this image? List them.
+image_elephant_action	image	TestMe.jpg	What is the large animal in the image doing? Answer in one sentence.
+image_elephant_color	image	TestMe.jpg	What color is the large animal? Answer with a few words.

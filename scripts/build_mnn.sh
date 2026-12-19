@@ -25,9 +25,11 @@ DSP_ARCH="${DSP_ARCH:-v81}"
 BUILD_TYPE="${BUILD_TYPE:-Release}"
 
 # Options shared by every target: MTP needs the transformer-fuse path and low-memory (weight quant).
+# OMNI enables the vision pipeline the image test cases need (visual.mnn runs on CPU via mllm).
 # SEP_BUILD stays at its default (ON): with SEP_BUILD=OFF the llm target becomes an OBJECT
 # library, which breaks the Android header-copy POST_BUILD in transformers/llm/engine.
 COMMON_OPTS=(-DMNN_BUILD_LLM=ON -DMNN_LOW_MEMORY=ON -DMNN_SUPPORT_TRANSFORMER_FUSE=ON
+             -DMNN_BUILD_LLM_OMNI=ON
              -DMNN_BUILD_SHARED_LIBS=ON -DMNN_BUILD_TEST=OFF)
 
 case "$TARGET" in
