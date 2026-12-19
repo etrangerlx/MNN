@@ -1195,6 +1195,16 @@ std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(B
                 originWeightSize = quanCommon->weightFloat.size();
             }
         }
+        // PTQ can emit inf scale for dead (all-zero-weight) channels; inf packed into the DSP
+        // weight blob dequantizes to inf/NaN. Clamp to zero in the freshly loaded Int8Common.
+        if (quanCommon != nullptr && quanCommon->alpha.get() != nullptr) {
+            auto* alpha = quanCommon->alpha.get();
+            for (size_t i = 0; i < quanCommon->alpha.size(); ++i) {
+                if (!std::isfinite(alpha[i])) {
+                    alpha[i] = 0.f;
+                }
+            }
+        }
     } else {
         originWeight = conv2d->weight()->data();
         originWeightSize = conv2d->weight()->size();
