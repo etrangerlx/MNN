@@ -12,6 +12,7 @@
 #include "SharedGather.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <math.h>
 #include "backend/cpu/CPUBackend.hpp"
 #include "CPUExtension.hpp"
@@ -1022,6 +1023,18 @@ DenseConvInt8TiledExecutor::DenseConvInt8TiledExecutor(Backend* backend, const O
                 return -1;
             }
             ::memset(compactInfo.get(), 0, 2 * scaleSize * sizeof(int16_t));
+            // Same dead-channel guard as the fp32 path: clamp non-finite fp16 scales to zero so
+            // neither the packed metadata nor the kernel sum can turn into inf/NaN.
+            {
+                int scaleCount = 2 * blockNum * oc;
+                auto quanHalf = const_cast<half_float::half*>(reinterpret_cast<const half_float::half*>(quanHalfPtr));
+                for (int i = 0; i < scaleCount; ++i) {
+                    float v = (float)quanHalf[i];
+                    if (!std::isfinite(v)) {
+                        quanHalf[i] = half_float::half(0.f);
+                    }
+                }
+            }
             _computeReorderKernelSumFp16(weightKernelSum, paramsKernelSum, (inputBlockQuantOption == 2),
                                          target->mWeightBits, quanHalfPtr, oc, kernelCount * ic,
                                          (float*)kernelsum.get(), UNIT, notConvertInt4ToInt8);
@@ -1038,6 +1051,17 @@ DenseConvInt8TiledExecutor::DenseConvInt8TiledExecutor(Backend* backend, const O
             return 0;
         }
         float* quanScalePtr = (float*)addressPtr[3];
+        // PTQ can emit inf scale for dead (all-zero-weight) channels. Inf poisons the per-block
+        // dequant metadata and the kernel-sum bias ((kernelSum - 8*blockSize) * inf = 0 * inf = NaN),
+        // so clamping non-finite scales to 0 makes a dead channel contribute exactly nothing.
+        {
+            int scaleCount = (asyWeight ? 2 : 1) * blockNum * oc;
+            for (int i = 0; i < scaleCount; ++i) {
+                if (!std::isfinite(quanScalePtr[i])) {
+                    quanScalePtr[i] = 0.f;
+                }
+            }
+        }
         _computeReorderQuantInfo(weightKernelSum, paramsKernelSum, (inputBlockQuantOption == 2), target->mWeightBits,
                                  asyWeight, quanScalePtr, oc, kernelCount * ic, pack, reorderedQuantInfo,
                                  (float*)kernelsum.get(), UNIT, notConvertInt4ToInt8);
