@@ -74,7 +74,7 @@ def process_src(task):
     if clean_tmp:
         rm_raw_result = run_subprocess(["rm", *raw_files], cwd=workdir, retries=1)
         if rm_raw_result.returncode != 0:
-            raise RuntimeError(f"Remove raw failed for src={src}")
+            print(f"[WARN] Remove raw failed for src={src}", flush=True)
 
     compile_cmd = [
         "python3",
@@ -94,7 +94,7 @@ def process_src(task):
             retries=1,
         )
         if rm_bin_result.returncode != 0:
-            raise RuntimeError(f"Remove bin failed for src={src}")
+            print(f"[WARN] Remove bin failed for src={src}", flush=True)
 
     lib_path = os.path.join(workdir, 'x86_64-linux-clang', 'lib' + graphname + '.so')
     return i, graphname, workdir, lib_path
@@ -190,7 +190,7 @@ def process_merge(key, merge_index):
         for workdir in workdirs:
             rm_workdir_result = run_subprocess(["rm", "-rf", workdir], retries=1)
             if rm_workdir_result.returncode != 0:
-                raise RuntimeError(f"Remove workdir failed: {workdir}")
+                print(f"[WARN] Remove workdir failed: {workdir}", flush=True)
 
 merge_keys = list(post_treat["merge"])
 raise_stack_limit()
