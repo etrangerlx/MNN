@@ -80,7 +80,6 @@ std::vector<VARP> MtpGeneration::mtpForward(Express::VARP input_embeds, VARP hid
     std::vector<Express::VARP> inputs = {input_embeds, hidden_states, attention_mask, \
         position_ids, logitsIndex};
     outputs = mMtpModulePool[moduleKey]->onForward(inputs);
-    
     mMtpMeta->sync();
     
 #if DEBUG_MODE == 3
@@ -124,6 +123,10 @@ std::vector<VARP> MtpGeneration::mtpForward(Express::VARP input_embeds, VARP hid
     
 void MtpGeneration::generate(GenerationParams& param) {
     int max_token = param.max_new_tokens;
+    // The first token is not sampled after prefill; sample it as the draft anchor.
+    if (mContext->current_token == -1 && !param.outputs.empty()) {
+        mContext->current_token = mLlm->sample(param.outputs[0], param.validLogitStart, param.validLogitSize);
+    }
     VARP input_embeds = param.input_embeds;
     if(input_embeds == nullptr && !param.input_ids.empty()) {
         auto input_ids = param.input_ids;
@@ -144,7 +147,10 @@ void MtpGeneration::generate(GenerationParams& param) {
         auto mtpDraft = mtpForward(prefill_embeds, prev_hidden_states);
         
         auto sample_size = mtpDraft[0]->getInfo()->dim[mtpDraft[0]->getInfo()->dim.size() - 1];
-        for(int i = 0; i < mLlm->mDraftLength; i++) {
+        // The MTP graph may emit fewer logits positions than mDraftLength (e.g. a
+        // single position); sample only what exists and let draftVerify reject the rest.
+        int num_logits = (mtpDraft[0]->getInfo()->dim.size() >= 2) ? mtpDraft[0]->getInfo()->dim[mtpDraft[0]->getInfo()->dim.size() - 2] : 1;
+        for(int i = 0; i < mLlm->mDraftLength && i < num_logits; i++) {
             auto sample_offset = i * sample_size;
             mtp_draft[i] = mLlm->sample(mtpDraft[0], sample_offset, sample_size);
         }
@@ -185,11 +191,22 @@ void MtpGeneration::generate(GenerationParams& param) {
 
         {
             drafts.insert(drafts.end(), mtp_draft.begin(), mtp_draft.end());
+            // draftVerify streams up to drafts.size() tokens in one pass, but the
+            // budget is only checked between iterations; cap the block at the
+            // remaining tokens so MTP never overshoots max_new_tokens like AR does.
+            int remain = max_token - len;
+            if ((int)drafts.size() > remain) {
+                drafts.resize(remain);
+            }
             mLlm->mMeta->add = drafts.size();
+            // LA ops snapshot state before verify per spec_block and replay/rebuild from
+            // remove on the next round to roll back rejected drafts.
+            mLlm->mMeta->spec_block = drafts.size();
 
             AUTOTIME;
             // do draft token parallel verify
             auto outputs = mLlm->forwardVec(drafts);
+            mLlm->mMeta->spec_block = 0;
             if(outputs.empty()) {
                 break;
             }
@@ -214,9 +231,14 @@ void MtpGeneration::generate(GenerationParams& param) {
                 mMtpMeta->remove         = drafts.size() - i_dft;
 
                 auto sample_size = mtpDraft[0]->getInfo()->dim[mtpDraft[0]->getInfo()->dim.size() - 1];
-                
+                int dim1 = (mtpDraft[0]->getInfo()->dim.size() >= 2) ? mtpDraft[0]->getInfo()->dim[1] : 1;
+
                 for(int i = 0; i < mLlm->mDraftLength; i++) {
-                    auto sample_offset = (i * mtpDraft[0]->getInfo()->dim[1] + i_dft - 1) * sample_size;
+                    auto sample_offset = (i * dim1 + i_dft - 1) * sample_size;
+                    // Stop sampling when logits positions run out instead of reading OOB.
+                    if (sample_offset + sample_size > mtpDraft[0]->getInfo()->size) {
+                        break;
+                    }
                     mtp_draft[i] = mLlm->sample(mtpDraft[0], sample_offset, sample_size);
                 }
                 

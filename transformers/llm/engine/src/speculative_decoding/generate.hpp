@@ -78,6 +78,9 @@ public:
     virtual ~MtpGeneration() = default;
     virtual bool load(Module::Config module_config) override;
     virtual void generate(GenerationParams& param) override;
+    virtual bool marksSpecBlock() const override {
+        return true;
+    }
 private:
     std::vector<MNN::Express::VARP> mtpForward(const std::vector<int>& input_ids, MNN::Express::VARP hidden_states);
     std::vector<MNN::Express::VARP> mtpForward(MNN::Express::VARP input_embeds, MNN::Express::VARP hidden_states);
