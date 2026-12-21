@@ -132,6 +132,15 @@ int Generation::draftVerify(VARP logits, const std::vector<int> &drafts, bool& s
     int i_dft = 1;
     {
         //AUTOTIME;
+        int numPos = (int)drafts.size() - 1;
+        if ((int)mDraftPosHits.size() < numPos) {
+            mDraftPosHits.resize(numPos, 0);
+            mDraftPosProposed.resize(numPos, 0);
+        }
+        for (int j = 0; j < numPos; j++) {
+            mDraftPosProposed[j]++;
+        }
+        mDraftVerifyRounds++;
         for(; i_dft < drafts.size(); i_dft++) {
             auto sample_size = logits->getInfo()->dim[logits->getInfo()->dim.size() - 1];
             auto sample_offset = logits->getInfo()->size - (drafts.size() - i_dft + 1) * sample_size;
@@ -152,6 +161,7 @@ int Generation::draftVerify(VARP logits, const std::vector<int> &drafts, bool& s
                 mContext->current_token = predict;
                 break;
             }
+            mDraftPosHits[i_dft - 1]++;
 
             if (nullptr != mContext->os) {
                 *mContext->os << mLlm->tokenizer_decode(predict);

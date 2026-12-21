@@ -219,6 +219,11 @@ void LookaheadGeneration::generate(GenerationParams& param) {
     MNN_PRINT("\n============== Speculative Decoding Statistics Start ===============\n");
     MNN_PRINT("Adopt speculative decode rate: %.2f%%\n", spl_rate);
     MNN_PRINT("Average speculative decode accept rate: %.2f%%\n", spl_accept_rate);
+    MNN_PRINT("Draft verify rounds: %ld\n", mDraftVerifyRounds);
+    for (size_t j = 0; j < mDraftPosHits.size(); j++) {
+        double hitRate = mDraftPosProposed[j] > 0 ? 100.0 * mDraftPosHits[j] / mDraftPosProposed[j] : 0.0;
+        MNN_PRINT("Draft token %d hit rate: %.2f%% (%ld/%ld)\n", (int)j + 1, hitRate, mDraftPosHits[j], mDraftPosProposed[j]);
+    }
 
     // speculative decoding vs autoregressive decoding cost time rate
     // assume add 10% time with every additional token decoding

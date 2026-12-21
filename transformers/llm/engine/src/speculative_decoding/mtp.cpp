@@ -298,6 +298,11 @@ void MtpGeneration::generate(GenerationParams& param) {
 
     MNN_PRINT("\n============== MTP Decoding Statistics Start ===============\n");
     MNN_PRINT("Average mtp decode accept rate: %.2f%%\n", spl_accept_rate);
+    MNN_PRINT("Draft verify rounds: %ld\n", mDraftVerifyRounds);
+    for (size_t j = 0; j < mDraftPosHits.size(); j++) {
+        double hitRate = mDraftPosProposed[j] > 0 ? 100.0 * mDraftPosHits[j] / mDraftPosProposed[j] : 0.0;
+        MNN_PRINT("Draft token %d hit rate: %.2f%% (%ld/%ld)\n", (int)j + 1, hitRate, mDraftPosHits[j], mDraftPosProposed[j]);
+    }
     MNN_PRINT("Verify length is: %d\n", verify_length);
 
     // speculative decoding vs autoregressive decoding cost time rate

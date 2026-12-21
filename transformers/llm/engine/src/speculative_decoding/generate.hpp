@@ -49,6 +49,10 @@ public:
     };
 protected:
     int draftVerify(MNN::Express::VARP logits, const std::vector<int>& drafts, bool& stop);
+    // Per-position draft hit statistics, filled by draftVerify; strategies print them.
+    std::vector<long> mDraftPosHits; // position j (0-based) = drafts[j + 1]
+    std::vector<long> mDraftPosProposed; // rounds where position j was proposed (drafts.size() > j + 1)
+    long mDraftVerifyRounds = 0;
     std::shared_ptr<LlmContext> mContext;
     Llm* mLlm;
 };
