@@ -33,12 +33,14 @@ int hmx_matmulq4fp16_mle32(uint8_t *c, const uint8_t *a, const uint8_t *b, const
 int hmx_matmulq4blockfp16_mle32(uint8_t *c, const uint8_t *a, const uint8_t *b, const uint8_t *b_scale,
                                 const uint8_t *bias, int m, int k, int n, int mp, int np, int kp, int scale_block_num,
                                 int scale_asymmetric, int weight_is_vrmpy);
-// Decode GEMV (M=1) integer path: symmetric int8 activation x int4 weight (vrmpy).
-// b = vrmpy-packed int4 weight; b_scale = per-oc-tile fp32 block scales; output fp16 linear.
+// Decode GEMV (M in {1, 2}) integer path: symmetric int8 activation x int4 weight (vrmpy).
+// b = vrmpy-packed int4 weight; b_scale = per-oc-tile fp32 block scales; output fp16 (M=1 linear,
+// M=2 pack-64 with two token rows, as is the activation `a`).
 // scale_asymmetric: each scale entry carries 32 fp32 qbias after its 32 fp32 scale, and the kernel
 // adds sum_b qbias[oc][b] * (sum of activations in block b).
 int hmx_matmulq4block_gemv_i8(uint8_t *c, const uint8_t *a, const uint8_t *b, const uint8_t *b_scale,
-                              const uint8_t *bias, int K, int N, int scale_block_num, int scale_asymmetric);
+                              const uint8_t *bias, int M, int K, int N, int scale_block_num,
+                              int scale_asymmetric);
 // FusedLinear decode: one GEMV over the members' own weight blobs with split outputs or a gate/up
 // SiLU epilogue; see DSP_OP_MATMUL_Q4A16_GEMV_I8_FUSED in htp_command.h.
 #define GEMV_I8_MAX_SEGMENTS 4

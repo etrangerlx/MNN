@@ -927,7 +927,10 @@ ErrorCode HexagonConvolution::onBuildCmd(const std::vector<Tensor *> &inputs, co
                                                     : (useConv1x1Direct ? DSP_OP_CONV1X1_DIRECT_FP16 : DSP_OP_IM2COL_CONVOLUTION_FP16);
         dst.back().build(static_cast<HexagonBackend*>(backend()), opType, &im2colParams, sizeof(im2colParams),
                          inputFds,  outputFds,  inputs, outputs);
-    } else if (area == 1 && mResource->useGemvI8 && mResource->gemvI8Weight.first != nullptr) {
+    } else if ((area == 1 ||
+                (area == 2 && (runtime->info().capabilities & DSP_CAP_GEMV_I8_M2) != 0)) &&
+               mResource->useGemvI8 && mResource->gemvI8Weight.first != nullptr) {
+        // M=2 (MTP verify forward) needs skel support: an older skel would read params[0] as M=1.
         auto weight = HexagonBackend::getDevicePtr(mResource->gemvI8Weight);
         int params[] = {area, icP * 32, ocP * 32, mResource->int4WeightType,    mResource->int4LayoutType,
                         mMp,  mNp,      mKp,      mResource->int4ScaleBlockNum, mResource->int4ScaleAsymmetric ? 1 : 0};

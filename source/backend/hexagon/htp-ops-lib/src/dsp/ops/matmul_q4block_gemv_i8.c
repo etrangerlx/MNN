@@ -1,4 +1,4 @@
-// Decode GEMV (M=1) for block-quant int4 weights using HVX integer vrmpy.
+// Decode GEMV (M in {1, 2}) for block-quant int4 weights using HVX integer vrmpy.
 //
 // Rationale (see hexagon_gemm_opt_strategy.md): for M=1 decode the HMX 64-row
 // tile is 98% wasted and the fp16 dequant is pure overhead. This kernel keeps
@@ -31,8 +31,8 @@
 // chunk still covers it. Asymmetric dequant is w = q*scale + qbias, so the dot product gains the
 // term sum_b qbias[oc][b] * (sum of block b's activations) -- see build_block_act_splats.
 //
-// OUTPUT: fp16, linear by output channel (for M=1 the NC4HW4 pack-64 layout
-// degenerates to linear), c[oc].
+// OUTPUT: fp16. M=1: linear by output channel, c[oc]. M=2: NC4HW4 pack-64 with two token rows,
+// row r of pack p at byte (p * 2 + r) * 128; the activation `a` uses the same layout.
 //
 // Execution: one ordered DMA chain (scales, then weight chunks) streams into VTCM while the issuing
 // thread quantizes the activation; workers take oc-tiles round-robin and start on a chunk as soon as
@@ -131,13 +131,17 @@ static void build_act_splats(const int8_t *qa, int n_groups, HVX_Vector *a_splat
   }
 }
 
-// Per-token symmetric int8 quantization of the single activation row (K fp16).
-static void quantize_activation_row(const __fp16 *a, int K, int8_t *qa_out, float *sa_out) {
+// Per-token symmetric int8 quantization of one activation row (K fp16). The row lives in a
+// pack-64 activation: pack i starts at element (i * packStride + row * 64); packStride is 64 for
+// M=1 and 128 for M=2 (two token rows interleaved per pack).
+static void quantize_activation_row(const __fp16 *a, int K, int8_t *qa_out, float *sa_out, int row,
+                                    int packStride) {
+  const __fp16 *ar       = a + (size_t) row * 64;
   const int        nv        = K / 64;  // K is a multiple of 64 (blocksize) for supported cases
   const HVX_Vector v_absmask = Q6_Vh_vsplat_R(0x7fff);
   HVX_Vector       v_max     = Q6_V_vzero();
   for (int i = 0; i < nv; ++i) {
-    HVX_Vector v = vmemu(a + i * 64);
+    HVX_Vector v = vmemu(ar + i * packStride);
     v_max        = Q6_Vhf_vmax_VhfVhf(v_max, Q6_V_vand_VV(v, v_absmask));
   }
   // Horizontal max: a vror tree leaves the max in every lane, so only one scalar is read back
@@ -160,8 +164,8 @@ static void quantize_activation_row(const __fp16 *a, int K, int8_t *qa_out, floa
   const HVX_Vector v_clamp_n = Q6_Vb_vsplat_R((int8_t) -127);
   int              k         = 0;
   for (; k + 128 <= K; k += 128) {
-    HVX_Vector v0    = vmemu(a + k);
-    HVX_Vector v1    = vmemu(a + k + 64);
+    HVX_Vector v0    = vmemu(ar + (k / 64) * packStride);
+    HVX_Vector v1    = vmemu(ar + (k / 64 + 1) * packStride);
     HVX_Vector s0    = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v0, v_inv));
     HVX_Vector s1    = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v1, v_inv));
     HVX_Vector i0    = vhf_to_h_round(s0);              // round-to-nearest fp16 -> int16
@@ -172,7 +176,7 @@ static void quantize_activation_row(const __fp16 *a, int K, int8_t *qa_out, floa
   }
   // tail: one 64-fp16 chunk (K multiple of 64)
   if (k < K) {
-    HVX_Vector v0 = vmemu(a + k);
+    HVX_Vector v0 = vmemu(ar + (k / 64) * packStride);
     HVX_Vector s0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(v0, v_inv));
     HVX_Vector i0 = vhf_to_h_round(s0);
     HVX_Vector i8 = Q6_Vb_vpack_VhVh_sat(Q6_V_vzero(), i0);
@@ -295,6 +299,59 @@ static inline HVX_Vector compute_oc_tile_i8(const uint8_t    *wtile,        // 5
   return out_sf;  // 32 fp32 lanes, oc order
 }
 
+// M=2 variant: both token rows accumulate against the same unpacked weight vectors, so the
+// weight stream is read and nibble-expanded once instead of running the M=1 kernel twice.
+static inline void compute_oc_tile_i8_m2(const uint8_t    *wtile,
+                                         const HVX_Vector *a_splat0, const HVX_Vector *a_splat1,
+                                         const float      *sw,
+                                         const HVX_Vector *qasum0, const HVX_Vector *qasum1,
+                                         int kp, int nblk, float sa0, float sa1, int asym,
+                                         HVX_Vector *out0_sf, HVX_Vector *out1_sf) {
+  const int  ktpb  = kp / nblk;
+  const int  entry = 32;
+  HVX_Vector out0_qf = Q6_V_vzero();
+  HVX_Vector out1_qf = Q6_V_vzero();
+  for (int b = 0; b < nblk; ++b) {
+    HVX_Vector acc0 = Q6_V_vzero();
+    HVX_Vector acc1 = Q6_V_vzero();
+    const int  kt0  = b * ktpb;
+    for (int ktl = 0; ktl < ktpb; ++ktl) {
+      const int         kt   = kt0 + ktl;
+      const uint8_t    *wt   = wtile + (size_t) kt * 512;
+      const HVX_Vector *asp0 = a_splat0 + kt * 8;
+      const HVX_Vector *asp1 = a_splat1 + kt * 8;
+      for (int l = 0; l < 4; ++l) {
+        HVX_VectorPair wv = unpack_vrmpy_weight_128(vmem(wt + l * 128));
+        acc0               = Q6_Vw_vrmpyacc_VwVbVb(acc0, Q6_V_lo_W(wv), asp0[2 * l]);
+        acc0               = Q6_Vw_vrmpyacc_VwVbVb(acc0, Q6_V_hi_W(wv), asp0[2 * l + 1]);
+        acc1               = Q6_Vw_vrmpyacc_VwVbVb(acc1, Q6_V_lo_W(wv), asp1[2 * l]);
+        acc1               = Q6_Vw_vrmpyacc_VwVbVb(acc1, Q6_V_hi_W(wv), asp1[2 * l + 1]);
+      }
+    }
+    HVX_Vector acc0_sf = sf_from_w(acc0);
+    HVX_Vector acc1_sf = sf_from_w(acc1);
+    HVX_Vector sw_sf   = vmem(sw + (size_t) b * entry);
+    HVX_Vector qb_sf   = Q6_V_vzero();
+    if (asym) {
+      const HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(sw_sf, Q6_Vh_vsplat_R(0x3C00));
+      sw_sf                  = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(w));
+      qb_sf                  = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(w));
+    }
+    HVX_Vector prod0 = Q6_Vqf32_vmpy_VsfVsf(acc0_sf, sw_sf);
+    HVX_Vector prod1 = Q6_Vqf32_vmpy_VsfVsf(acc1_sf, sw_sf);
+    if (asym) {
+      prod0 = Q6_Vqf32_vadd_Vqf32Vqf32(prod0, Q6_Vqf32_vmpy_VsfVsf(qb_sf, qasum0[b]));
+      prod1 = Q6_Vqf32_vadd_Vqf32Vqf32(prod1, Q6_Vqf32_vmpy_VsfVsf(qb_sf, qasum1[b]));
+    }
+    out0_qf = Q6_Vqf32_vadd_Vqf32Vqf32(out0_qf, prod0);
+    out1_qf = Q6_Vqf32_vadd_Vqf32Vqf32(out1_qf, prod1);
+  }
+  HVX_Vector v_sa0 = Q6_V_vsplat_R(*(const uint32_t *) &sa0);
+  HVX_Vector v_sa1 = Q6_V_vsplat_R(*(const uint32_t *) &sa1);
+  *out0_sf         = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(out0_qf), v_sa0));
+  *out1_sf         = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(out1_qf), v_sa1));
+}
+
 // Output routing over "members" laid out back to back in VTCM by global oc-tile.
 //  plain GEMV: one member, one output, unit = tile.
 //  split   (FusedLinear QKV):    member p's tiles go to outputs[p]; unit = tile. One launch
@@ -320,7 +377,7 @@ typedef struct {
 typedef struct {
   const gemv_i8_layout_t *lay;
   const uint8_t          *vtcm_weight;  // int4 vrmpy layout; global tile `tile_base` at offset 0
-  const HVX_Vector       *a_splat;      // K/4 pre-splatted qa words
+  const HVX_Vector       *a_splat;      // K/4 pre-splatted qa words, token row 0
   const float            *vtcm_sw;      // scales of tile `tile_base` at offset 0, nblk*(asym?64:32) per tile
   const HVX_Vector       *qasum_splat;  // nblk pre-splatted block activation sums, NULL when symmetric
   int                     kp, nblk;
@@ -329,6 +386,11 @@ typedef struct {
   int                     tile_base;
   int                     u_start, u_end, u_step;  // output units handled by this worker
   worker_synctoken_t     *sync;
+  // M=2 only: token row 1 activation data and per-row scale.
+  int                     m;
+  const HVX_Vector       *a_splat1;
+  const HVX_Vector       *qasum1;
+  float                   sa1;
 } gemv_i8_task_t;
 
 static inline void wait_dma_desc_done(const dma_desc_1d_t *desc) {
@@ -351,6 +413,25 @@ static inline HVX_Vector gemv_i8_tile_hf(const gemv_i8_task_t *s, int tile, int 
     out_hf            = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(out_hf, v_bias));
   }
   return out_hf;
+}
+
+// M=2: both token rows of one oc-tile, fp16 in the low 32 lanes.
+static inline void gemv_i8_tile_hf2(const gemv_i8_task_t *s, int tile, int p, int l, HVX_Vector *v0,
+                                    HVX_Vector *v1) {
+  const int      local = tile - s->tile_base;
+  const uint8_t *wtile = s->vtcm_weight + (size_t) local * 512 * s->kp;
+  const float   *sw    = s->vtcm_sw + (size_t) local * s->nblk * 32;
+  HVX_Vector     sf0, sf1;
+  compute_oc_tile_i8_m2(wtile, s->a_splat, s->a_splat1, sw, s->qasum_splat, s->qasum1, s->kp, s->nblk,
+                        s->sa, s->sa1, s->asym, &sf0, &sf1);
+  *v0 = sf32_to_hf_low(sf0);
+  *v1 = sf32_to_hf_low(sf1);
+  const uint8_t *bias = s->lay->bias[p];
+  if (bias) {
+    HVX_Vector v_bias = vmemu((const __fp16 *) bias + (size_t) l * 32);
+    *v0             = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(*v0, v_bias));
+    *v1             = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(*v1, v_bias));
+  }
 }
 
 static inline void gemv_i8_wait_tile(const gemv_i8_layout_t *lay, int p, int l) {
@@ -380,6 +461,16 @@ static void gemv_i8_worker_loop(void *data, int _worker_index) {
       }
       l = u - lay->tile_begin[p];
       gemv_i8_wait_tile(lay, p, l);
+      if (s->m == 2) {
+        // Pack-64 output: tile l covers channels l*32, i.e. half a pack; the two token rows are
+        // 128 bytes apart inside the pack. Workers still write disjoint 64B regions.
+        HVX_Vector    v0, v1;
+        gemv_i8_tile_hf2(s, u, p, l, &v0, &v1);
+        uint8_t *obase = lay->out[p] + (size_t) (l >> 1) * 256 + (size_t) (l & 1) * 64;
+        vstu_variable(obase, 32 * sizeof(__fp16), v0);
+        vstu_variable(obase + 128, 32 * sizeof(__fp16), v1);
+        continue;
+      }
       v = gemv_i8_tile_hf(s, u, p, l);
     }
     vstu_variable(lay->out[p] + (size_t) l * 32 * sizeof(__fp16), 32 * sizeof(__fp16), v);
@@ -392,9 +483,12 @@ typedef struct {
   int            np;      // oc-tiles of this member
 } gemv_i8_member_t;
 
-static int gemv_i8_run(gemv_i8_layout_t *lay, const gemv_i8_member_t *mem, const uint8_t *a, int K, int scale_block_num,
-                       int scale_asymmetric) {
+static int gemv_i8_run(gemv_i8_layout_t *lay, const gemv_i8_member_t *mem, const uint8_t *a, int M, int K,
+                       int scale_block_num, int scale_asymmetric) {
   if (scale_block_num <= 0 || (K % 64) != 0 || lay->nmem < 1 || lay->nmem > GEMV_I8_MAX_SEGMENTS) {
+    return -1;
+  }
+  if (M != 1 && M != 2) {
     return -1;
   }
   const int kp   = K / 32;
@@ -412,8 +506,8 @@ static int gemv_i8_run(gemv_i8_layout_t *lay, const gemv_i8_member_t *mem, const
     np += mem[p].np;
   }
   lay->tile_begin[lay->nmem] = np;
-  if (lay->gate_up && (lay->nmem != 2 || mem[0].np != mem[1].np)) {
-    return -1;
+  if (lay->gate_up && (lay->nmem != 2 || mem[0].np != mem[1].np || M != 1)) {
+    return -1;  // the fused gate/up epilogue stays M=1
   }
 
   const size_t weight_tile_bytes = (size_t) 512 * kp;  // per oc-tile (int4 vrmpy layout)
@@ -431,8 +525,10 @@ static int gemv_i8_run(gemv_i8_layout_t *lay, const gemv_i8_member_t *mem, const
 
   // Check if the whole weight fits in VTCM (fast path: single DMA chain, max overlap).
   const size_t vtcm_total = vtcm_manager_get_vtcm_size();
-  const size_t need       = (size_t) K + (size_t) n_groups * sizeof(HVX_Vector) + qasum_bytes + qscratch_bytes +
-                            (size_t) np * sw_bytes_per_oc + (size_t) np * weight_tile_bytes + 4096;
+  // Per-token activation state (qa + splats), one copy per row when M=2.
+  const size_t act_bytes = (size_t) M * ((size_t) K + (size_t) n_groups * sizeof(HVX_Vector) + qasum_bytes +
+                                         qscratch_bytes);
+  const size_t need       = act_bytes + (size_t) np * sw_bytes_per_oc + (size_t) np * weight_tile_bytes + 4096;
   if (need > vtcm_total) {
     if (lay->nmem != 1) {
       return -1;  // fused projections are only emitted when they fit (host checks the VTCM size)
@@ -441,8 +537,7 @@ static int gemv_i8_run(gemv_i8_layout_t *lay, const gemv_i8_member_t *mem, const
     const uint8_t *b_scale = b_wt + (size_t) np * weight_tile_bytes;
     // Chunked path (e.g. lm_head): two VTCM buffers, so the DMA of chunk c + 1 streams while the workers
     // compute chunk c, instead of each chunk's DMA and compute running back to back.
-    const size_t fixed_bytes =
-      (size_t) K + (size_t) n_groups * sizeof(HVX_Vector) + qasum_bytes + qscratch_bytes + 4096;
+    const size_t fixed_bytes = act_bytes + 4096;
     const size_t per_np = weight_tile_bytes + sw_bytes_per_oc;
     if (vtcm_total <= fixed_bytes || per_np == 0) {
       return -1;
@@ -455,12 +550,18 @@ static int gemv_i8_run(gemv_i8_layout_t *lay, const gemv_i8_member_t *mem, const
       np_chunk = np;
     }
 
-    // VTCM layout: qa / a_splat / qasum_splat / qscratch / {sw, weight} x 2
-    uint8_t    *vtcm        = (uint8_t *) vtcm_manager_get_vtcm_base();
-    int8_t     *vtcm_qa     = (int8_t *) vtcm_seq_alloc(&vtcm, (size_t) K * sizeof(int8_t));
-    HVX_Vector *vtcm_asplat = (HVX_Vector *) vtcm_seq_alloc(&vtcm, (size_t) n_groups * sizeof(HVX_Vector));
-    HVX_Vector *vtcm_qasum  = asym ? (HVX_Vector *) vtcm_seq_alloc(&vtcm, qasum_bytes) : NULL;
-    int32_t    *vtcm_qscr   = asym ? (int32_t *) vtcm_seq_alloc(&vtcm, qscratch_bytes) : NULL;
+    // VTCM layout: per-row {qa, a_splat, qasum_splat, qscratch} x M, then {sw, weight} x 2
+    uint8_t    *vtcm             = (uint8_t *) vtcm_manager_get_vtcm_base();
+    int8_t     *vtcm_qa[2];
+    HVX_Vector *vtcm_asplat[2];
+    HVX_Vector *vtcm_qasum[2];
+    int32_t    *vtcm_qscr[2];
+    for (int r = 0; r < M; ++r) {
+      vtcm_qa[r]     = (int8_t *) vtcm_seq_alloc(&vtcm, (size_t) K * sizeof(int8_t));
+      vtcm_asplat[r] = (HVX_Vector *) vtcm_seq_alloc(&vtcm, (size_t) n_groups * sizeof(HVX_Vector));
+      vtcm_qasum[r]  = asym ? (HVX_Vector *) vtcm_seq_alloc(&vtcm, qasum_bytes) : NULL;
+      vtcm_qscr[r]   = asym ? (int32_t *) vtcm_seq_alloc(&vtcm, qscratch_bytes) : NULL;
+    }
     float      *vtcm_sw[2];
     uint8_t    *vtcm_weight[2];
     for (int b = 0; b < 2; ++b) {
@@ -492,11 +593,13 @@ static int gemv_i8_run(gemv_i8_layout_t *lay, const gemv_i8_member_t *mem, const
 
     // The first chunk's DMA overlaps the activation quantization.
     GEMV_I8_ISSUE_CHUNK(0, 0, np_chunk);
-    float sa = 1.0f;
-    quantize_activation_row((const __fp16 *) a, K, vtcm_qa, &sa);
-    build_act_splats(vtcm_qa, n_groups, vtcm_asplat);
-    if (asym) {
-      build_block_act_splats(vtcm_qa, K, nblk, vtcm_qscr, vtcm_qasum);
+    float sa[2] = {1.0f, 1.0f};
+    for (int r = 0; r < M; ++r) {
+      quantize_activation_row((const __fp16 *) a, K, vtcm_qa[r], &sa[r], r, 64 * M);
+      build_act_splats(vtcm_qa[r], n_groups, vtcm_asplat[r]);
+      if (asym) {
+        build_block_act_splats(vtcm_qa[r], K, nblk, vtcm_qscr[r], vtcm_qasum[r]);
+      }
     }
     dma_wait_for_idle();
     lay->wdesc = NULL;
@@ -523,8 +626,12 @@ static int gemv_i8_run(gemv_i8_layout_t *lay, const gemv_i8_member_t *mem, const
         if (s1 > oy_end) {
           s1 = oy_end;
         }
-        tasks[w] = (gemv_i8_task_t) { lay,  vtcm_weight[buf], vtcm_asplat, vtcm_sw[buf], vtcm_qasum, kp,   nblk, sa,
-                                      asym, oy_base,          s0,          s1,           1,          &sync };
+        tasks[w] = (gemv_i8_task_t) { lay,           vtcm_weight[buf],        vtcm_asplat[0],
+                                      vtcm_sw[buf],  vtcm_qasum[0],           kp,
+                                      nblk,          sa[0],                   asym,
+                                      oy_base,       s0,                      s1,
+                                      1,             &sync,                   M,
+                                      vtcm_asplat[1], vtcm_qasum[1],          sa[1] };
         worker_pool_job_t job;
         job.fptr = gemv_i8_worker_loop;
         job.dptr = &tasks[w];
@@ -540,11 +647,17 @@ static int gemv_i8_run(gemv_i8_layout_t *lay, const gemv_i8_member_t *mem, const
     return 0;
   }
 
-  uint8_t    *vtcm        = (uint8_t *) vtcm_manager_get_vtcm_base();
-  int8_t     *vtcm_qa     = (int8_t *) vtcm_seq_alloc(&vtcm, (size_t) K * sizeof(int8_t));
-  HVX_Vector *vtcm_asplat = (HVX_Vector *) vtcm_seq_alloc(&vtcm, (size_t) n_groups * sizeof(HVX_Vector));
-  HVX_Vector *vtcm_qasum  = asym ? (HVX_Vector *) vtcm_seq_alloc(&vtcm, qasum_bytes) : NULL;
-  int32_t    *vtcm_qscr   = asym ? (int32_t *) vtcm_seq_alloc(&vtcm, qscratch_bytes) : NULL;
+  uint8_t    *vtcm             = (uint8_t *) vtcm_manager_get_vtcm_base();
+  int8_t     *vtcm_qa[2];
+  HVX_Vector *vtcm_asplat[2];
+  HVX_Vector *vtcm_qasum[2];
+  int32_t    *vtcm_qscr[2];
+  for (int r = 0; r < M; ++r) {
+    vtcm_qa[r]     = (int8_t *) vtcm_seq_alloc(&vtcm, (size_t) K * sizeof(int8_t));
+    vtcm_asplat[r] = (HVX_Vector *) vtcm_seq_alloc(&vtcm, (size_t) n_groups * sizeof(HVX_Vector));
+    vtcm_qasum[r]  = asym ? (HVX_Vector *) vtcm_seq_alloc(&vtcm, qasum_bytes) : NULL;
+    vtcm_qscr[r]   = asym ? (int32_t *) vtcm_seq_alloc(&vtcm, qscratch_bytes) : NULL;
+  }
   float      *vtcm_sw     = (float *) vtcm_seq_alloc(&vtcm, (size_t) np * sw_bytes_per_oc);
   uint8_t    *vtcm_weight = (uint8_t *) vtcm_seq_alloc(&vtcm, (size_t) np * weight_tile_bytes);
 
@@ -619,11 +732,13 @@ static int gemv_i8_run(gemv_i8_layout_t *lay, const gemv_i8_member_t *mem, const
   dmstart(&desc[0]);
 
   // 2. quantize activation to symmetric int8 + pre-splat (overlaps the DMA above).
-  float sa = 1.0f;
-  quantize_activation_row((const __fp16 *) a, K, vtcm_qa, &sa);
-  build_act_splats(vtcm_qa, n_groups, vtcm_asplat);
-  if (asym) {
-    build_block_act_splats(vtcm_qa, K, nblk, vtcm_qscr, vtcm_qasum);
+  float sa[2] = {1.0f, 1.0f};
+  for (int r = 0; r < M; ++r) {
+    quantize_activation_row((const __fp16 *) a, K, vtcm_qa[r], &sa[r], r, 64 * M);
+    build_act_splats(vtcm_qa[r], n_groups, vtcm_asplat[r]);
+    if (asym) {
+      build_block_act_splats(vtcm_qa[r], K, nblk, vtcm_qscr[r], vtcm_qasum[r]);
+    }
   }
 
   // 3. compute, round-robin over output units, each gated on its chunk's descriptor.
@@ -631,8 +746,12 @@ static int gemv_i8_run(gemv_i8_layout_t *lay, const gemv_i8_member_t *mem, const
   worker_pool_synctoken_init(&sync, nw);
   gemv_i8_task_t tasks[nw];
   for (int w = 0; w < nw; ++w) {
-    tasks[w] = (gemv_i8_task_t) { lay, vtcm_weight, vtcm_asplat, vtcm_sw, vtcm_qasum, kp, nblk,
-                                  sa,  asym,        0,           w,       nunits,     nw, &sync };
+    tasks[w] = (gemv_i8_task_t) { lay,           vtcm_weight,          vtcm_asplat[0],
+                                  vtcm_sw,       vtcm_qasum[0],         kp,
+                                  nblk,          sa[0],                 asym,
+                                  0,             w,                     nunits,
+                                  nw,            &sync,                 M,
+                                  vtcm_asplat[1], vtcm_qasum[1],        sa[1] };
     worker_pool_job_t job;
     job.fptr = gemv_i8_worker_loop;
     job.dptr = &tasks[w];
@@ -649,7 +768,8 @@ static int gemv_i8_run(gemv_i8_layout_t *lay, const gemv_i8_member_t *mem, const
 }
 
 int hmx_matmulq4block_gemv_i8(uint8_t *c, const uint8_t *a, const uint8_t *b_wt, const uint8_t *b_scale,
-                              const uint8_t *bias, int K, int N, int scale_block_num, int scale_asymmetric) {
+                              const uint8_t *bias, int M, int K, int N, int scale_block_num,
+                              int scale_asymmetric) {
   if ((N % 32) != 0 || (K % 32) != 0 || b_scale != b_wt + (size_t) (K / 32) * (N / 32) * 512) {
     return -1;
   }
@@ -659,7 +779,7 @@ int hmx_matmulq4block_gemv_i8(uint8_t *c, const uint8_t *a, const uint8_t *b_wt,
   lay.out[0]                 = c;
   lay.bias[0]                = bias;
   const gemv_i8_member_t mem = { b_wt, N / 32 };
-  return gemv_i8_run(&lay, &mem, a, K, scale_block_num, scale_asymmetric);
+  return gemv_i8_run(&lay, &mem, a, M, K, scale_block_num, scale_asymmetric);
 }
 
 int hmx_matmulq4block_gemv_i8_fused(uint8_t *const *outs, const uint8_t *const *weights, const uint8_t *const *biases,
@@ -682,5 +802,5 @@ int hmx_matmulq4block_gemv_i8_fused(uint8_t *const *outs, const uint8_t *const *
     lay.bias[p]   = biases[p];
     lay.out[p]    = gate_up ? outs[0] : outs[p];
   }
-  return gemv_i8_run(&lay, mem, a, K, scale_block_num, scale_asymmetric);
+  return gemv_i8_run(&lay, mem, a, 1, K, scale_block_num, scale_asymmetric);
 }

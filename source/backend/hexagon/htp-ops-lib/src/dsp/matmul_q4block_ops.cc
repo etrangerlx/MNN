@@ -35,16 +35,16 @@ AEEResult htp_ops_matmul_q4block_a16_fp16(uint8_t *output, uint8_t *activation, 
   return 0;
 }
 
-// Decode GEMV (M=1) integer vrmpy path. weight buffer layout:
+// Decode GEMV (M in {1, 2}) integer vrmpy path. weight buffer layout:
 //   [int4 vrmpy weight: icP*ocP*512 bytes][sw fp32: ocP*nblk*32*(asym ? 2 : 1)*4 bytes]
 // Each asymmetric scale entry is 32 fp32 scale followed by 32 fp32 qbias.
-AEEResult htp_ops_matmul_q4a16_gemv_i8(uint8_t *output, uint8_t *activation, uint8_t *weight, uint8_t *bias, int32 k,
-                                       int32 n, int32 scale_block_num, int32 scale_asymmetric) {
+AEEResult htp_ops_matmul_q4a16_gemv_i8(uint8_t *output, uint8_t *activation, uint8_t *weight, uint8_t *bias, int32 m,
+                                       int32 k, int32 n, int32 scale_block_num, int32 scale_asymmetric) {
   int            icP     = (k + 31) / 32;
   int            ocP     = (n + 31) / 32;
   const uint8_t *b_scale = weight + (size_t) icP * ocP * 512;
   int            mm_ret =
-    hmx_matmulq4block_gemv_i8(output, activation, weight, b_scale, bias, k, n, scale_block_num, scale_asymmetric);
+    hmx_matmulq4block_gemv_i8(output, activation, weight, b_scale, bias, m, k, n, scale_block_num, scale_asymmetric);
   if (mm_ret != 0) {
     FARF(ALWAYS, "q4 gemv i8 matmul failed: %d", mm_ret);
     return mm_ret;

@@ -141,6 +141,8 @@ enum DSPCapability {
   DSP_CAP_GATED_RMS_NORM = 1u << 4,
   // DSP_OP_MATMUL_Q4A16_BLOCK_FP16 reads params[11] / [12] as the row stride / first row of a row window.
   DSP_CAP_Q4_ROW_WINDOW  = 1u << 5,
+  // DSP_OP_MATMUL_Q4A16_GEMV_I8 accepts params[0] == 2: two token rows, pack-64 activation and output.
+  DSP_CAP_GEMV_I8_M2     = 1u << 6,
 };
 
 #ifdef __cplusplus
