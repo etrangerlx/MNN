@@ -354,8 +354,10 @@ class Qwen3_5Mtp(Mtp):
 
         with torch.no_grad():
             attn = self.decoder.self_attn
-            if isinstance(self.num_attention_heads, list):
-                attn.export_fused_attn = True
+            # Emit the LlmExporter::FusedAttention custom op (same as the main model):
+            # the standard path traces without past KV and exports a stateless
+            # attention whose decode rounds lose all cross-block context.
+            attn.export_fused_attn = True
             for name, child in attn.named_children():
                 if isinstance(child, torch.nn.Linear):
                     setattr(attn, name, build_faker(child, f'/mtp_layers.0/self_attn/{name}/Linear'))

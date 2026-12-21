@@ -61,9 +61,21 @@ std::vector<VARP> MtpGeneration::mtpForward(Express::VARP input_embeds, VARP hid
     VARP logitsIndex;
     bool inDecode = mContext->gen_seq_len > 0;
     bool isAllLogists = inDecode ? true : false;
+    if (!inDecode) {
+        // The MTP KV cache is independent from the main model's and starts empty,
+        // so the prefill block must anchor at position 0. Decode blocks keep the
+        // all_seq_len base, which equals the MTP cache length because every
+        // committed token is fed to the MTP head exactly once.
+        auto posInfo = position_ids->getInfo();
+        auto posPtr = position_ids->writeMap<int>();
+        for (int axis = 0; axis < posInfo->dim[0]; ++axis) {
+            for (int i = 0; i < seq_len; ++i) {
+                posPtr[axis * seq_len + i] = i;
+            }
+        }
+    }
     int seqLenKey = inDecode ? seq_len : mLlm->mPrefillKey;
     auto moduleKey = std::make_pair(seqLenKey, isAllLogists);
-    
     if(mMtpModulePool.find(moduleKey) == mMtpModulePool.end()) {
         MNN_PRINT("Warning: mtp module need new clone, cloning now.\n");
         mLlm->mRuntimeManager->setHintPtr(Interpreter::KVCACHE_INFO, mMtpMeta.get());
@@ -138,21 +150,22 @@ void MtpGeneration::generate(GenerationParams& param) {
     
     // generate first draft
     std::vector<int> mtp_draft(mLlm->mDraftLength);
+    int nDraft = 0;
     {
-        mMtpMeta->remove = 0;
         auto cur_embed = mLlm->embedding({mContext->current_token});
         auto pre_embeds = _Split(input_embeds, {1, input_embeds->getInfo()->dim[0]-1}, 0);
         auto prefill_embeds = _Concat({pre_embeds[1], cur_embed}, 0);
 
         auto mtpDraft = mtpForward(prefill_embeds, prev_hidden_states);
-        
-        auto sample_size = mtpDraft[0]->getInfo()->dim[mtpDraft[0]->getInfo()->dim.size() - 1];
-        // The MTP graph may emit fewer logits positions than mDraftLength (e.g. a
-        // single position); sample only what exists and let draftVerify reject the rest.
-        int num_logits = (mtpDraft[0]->getInfo()->dim.size() >= 2) ? mtpDraft[0]->getInfo()->dim[mtpDraft[0]->getInfo()->dim.size() - 2] : 1;
-        for(int i = 0; i < mLlm->mDraftLength && i < num_logits; i++) {
-            auto sample_offset = i * sample_size;
-            mtp_draft[i] = mLlm->sample(mtpDraft[0], sample_offset, sample_size);
+        // One MTP forward yields exactly one usable draft: only the last logits
+        // position holds the (emb(next token), h(current token)) pair that predicts
+        // an unseen token. Deeper drafts need chained forwards through the MTP
+        // internal hidden state, which the exported graph does not expose.
+        if (!mtpDraft.empty() && mtpDraft[0].get() != nullptr) {
+            auto sample_size = mtpDraft[0]->getInfo()->dim[mtpDraft[0]->getInfo()->dim.size() - 1];
+            auto last_offset = (int)(mtpDraft[0]->getInfo()->size - sample_size);
+            mtp_draft[0] = mLlm->sample(mtpDraft[0], last_offset, sample_size);
+            nDraft = mtp_draft[0] >= 0 ? 1 : 0;
         }
     }
 
@@ -190,7 +203,7 @@ void MtpGeneration::generate(GenerationParams& param) {
         mLlm->updateContext(0, 1);
 
         {
-            drafts.insert(drafts.end(), mtp_draft.begin(), mtp_draft.end());
+            drafts.insert(drafts.end(), mtp_draft.begin(), mtp_draft.begin() + nDraft);
             // draftVerify streams up to drafts.size() tokens in one pass, but the
             // budget is only checked between iterations; cap the block at the
             // remaining tokens so MTP never overshoots max_new_tokens like AR does.
@@ -217,7 +230,7 @@ void MtpGeneration::generate(GenerationParams& param) {
 
             // verify draft token whether be accepted
             int i_dft = draftVerify(logits, drafts, stop);
-            
+
             // MTP Draft Generate
             {
                 AUTOTIME;
@@ -228,18 +241,18 @@ void MtpGeneration::generate(GenerationParams& param) {
                 currentIds.push_back(mContext->current_token);
                 auto prev_hidden_states = outputs[1];
                 auto mtpDraft = mtpForward(currentIds, prev_hidden_states);
-                mMtpMeta->remove         = drafts.size() - i_dft;
+                // Rejected drafts were never fed to the MTP head, so its cache only
+                // holds committed tokens and needs no rollback.
 
-                auto sample_size = mtpDraft[0]->getInfo()->dim[mtpDraft[0]->getInfo()->dim.size() - 1];
-                int dim1 = (mtpDraft[0]->getInfo()->dim.size() >= 2) ? mtpDraft[0]->getInfo()->dim[1] : 1;
-
-                for(int i = 0; i < mLlm->mDraftLength; i++) {
-                    auto sample_offset = (i * dim1 + i_dft - 1) * sample_size;
-                    // Stop sampling when logits positions run out instead of reading OOB.
-                    if (sample_offset + sample_size > mtpDraft[0]->getInfo()->size) {
-                        break;
-                    }
-                    mtp_draft[i] = mLlm->sample(mtpDraft[0], sample_offset, sample_size);
+                // One forward yields one draft: sample the last logits position, the
+                // pair (emb(current_token), h(last committed token)) predicting the
+                // next unseen token.
+                nDraft = 0;
+                if (!mtpDraft.empty() && mtpDraft[0].get() != nullptr) {
+                    auto sample_size = mtpDraft[0]->getInfo()->dim[mtpDraft[0]->getInfo()->dim.size() - 1];
+                    auto last_offset = (int)(mtpDraft[0]->getInfo()->size - sample_size);
+                    mtp_draft[0] = mLlm->sample(mtpDraft[0], last_offset, sample_size);
+                    nDraft = mtp_draft[0] >= 0 ? 1 : 0;
                 }
                 
             }
