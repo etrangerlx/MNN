@@ -32,6 +32,15 @@ static bool useW8A16GemvI8() {
     return enabled;
 }
 
+// A/B switch for the int4 vrmpy decode GEMV; =0 forces the HMX int4 decode path.
+static bool useQ4GemvI8() {
+    static const bool enabled = []() {
+        const char* value = std::getenv("MNN_HEXAGON_GEMV_I8");
+        return value == nullptr || !(value[0] == '0' && value[1] == '\0');
+    }();
+    return enabled;
+}
+
 static void setHexagonIm2ColParameter(ConvolutionCommon::Im2ColParameter& param,
                                       const Convolution2DCommon* convCommon,
                                       Tensor* input, Tensor* output, int padX, int padY, int pack) {
@@ -1165,14 +1174,18 @@ std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(B
             res->int4ScaleBlockNum = header.blocks;
             res->int4ScaleAsymmetric = header.asymmetric != 0;
             res->useInt4W4A16 = true;
-            if (header.kind == 1) {
-                res->gemvI8Weight = chunk;
-                res->useGemvI8 = true;
-            } else {
-                res->int4Weight = chunk;
+            // Cache kind must match the GEMV_I8 switch, else a stale blob of the other layout is used.
+            if (header.kind == (useQ4GemvI8() ? 1 : 2)) {
+                if (header.kind == 1) {
+                    res->gemvI8Weight = chunk;
+                    res->useGemvI8 = true;
+                } else {
+                    res->int4Weight = chunk;
+                }
+                static_cast<HexagonBackend*>(backend)->markHostInput(chunk, (int)header.bytes);
+                return res;
             }
-            static_cast<HexagonBackend*>(backend)->markHostInput(chunk, (int)header.bytes);
-            return res;
+            cacheAlloc->free(chunk);
         }
     }
     bool useIm2Col = !useInt4W4A16;
@@ -1306,7 +1319,7 @@ std::shared_ptr<HexagonConvolution::Resource> HexagonConvolution::makeResource(B
         // The vrmpy layout wins decode on both v79 and v81 (v79: +16..33% tok/s, prefill -2..6% through
         // path A), so from v79 up only the shape decides. Older architectures were never measured and the
         // kernel has no capability bit to fall back on, so they keep the plain layout.
-        const bool gemvShapeOk = dequantInWeight && convHvxArch >= 79 && (ic % 32 == 0) && (ic % 64 == 0) &&
+        const bool gemvShapeOk = useQ4GemvI8() && dequantInWeight && convHvxArch >= 79 && (ic % 32 == 0) && (ic % 64 == 0) &&
                                  ((ic / 32) % int4ScaleBlockNum == 0);
         if (gemvShapeOk) {
             const size_t gemvWeightBytes = (size_t)icP * ocP * 512;
