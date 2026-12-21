@@ -4,11 +4,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <pthread.h>
 #include <sstream>
 #include <string>
+#include <time.h>
 #include <unordered_map>
 #include <vector>
 #include <MNN/MNNDefine.h>
@@ -27,6 +29,25 @@ static std::mutex& dspMappedBuffersMutex() {
     static std::mutex mutex;
     return mutex;
 }
+
+#ifdef MNN_GPU_TIME_PROFILE
+// Host-side RPC timing: power RPCs fire only on refcount 0<->1 transitions, execute RPCs once per flush.
+static std::atomic<uint64_t> gProfilePowerAcquireUs{0};
+static std::atomic<int> gProfilePowerAcquireCalls{0};
+static std::atomic<uint64_t> gProfilePowerReleaseUs{0};
+static std::atomic<int> gProfilePowerReleaseCalls{0};
+static std::atomic<uint64_t> gProfileExecuteUs{0};
+static std::atomic<int> gProfileExecuteCalls{0};
+static std::atomic<uint64_t> gProfileExecuteCmdUs{0};
+static std::atomic<int> gProfileExecuteCmdCalls{0};
+static std::atomic<uint64_t> gProfileExecuteSyncUs{0};
+static std::atomic<int> gProfileExecuteSyncCalls{0};
+static uint64_t nowUs() {
+    struct timespec ts;
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000;
+}
+#endif
 
 static std::vector<HexagonBuffer*>& dspMappedBuffers() {
     static std::vector<HexagonBuffer*> buffers;
@@ -605,7 +626,14 @@ static bool acquireDspPowerLocked(HexagonContext* context) {
         ++gDspPowerRefCount;
         return true;
     }
+#ifdef MNN_GPU_TIME_PROFILE
+    uint64_t t0 = nowUs();
+#endif
     int err = context->powerAcquire();
+#ifdef MNN_GPU_TIME_PROFILE
+    gProfilePowerAcquireUs += nowUs() - t0;
+    gProfilePowerAcquireCalls++;
+#endif
     if (err != 0) {
         MNN_ERROR("[Hexagon] failed to acquire DSP power: %d\n", err);
         return false;
@@ -623,7 +651,14 @@ static void releaseDspPowerLocked(HexagonContext* context) {
         return;
     }
     if (ensureDspSessionOnCurrentThreadLocked(context) && context->powerRelease != nullptr) {
+#ifdef MNN_GPU_TIME_PROFILE
+        uint64_t t0 = nowUs();
+#endif
         int err = context->powerRelease();
+#ifdef MNN_GPU_TIME_PROFILE
+        gProfilePowerReleaseUs += nowUs() - t0;
+        gProfilePowerReleaseCalls++;
+#endif
         if (err != 0) {
             MNN_ERROR("[Hexagon] failed to release DSP power: %d\n", err);
         }
@@ -999,6 +1034,9 @@ void HexagonRuntime::flushCommand() const {
         int ret = 0;
         {
             std::lock_guard<std::mutex> lock(dspSessionMutex());
+#ifdef MNN_GPU_TIME_PROFILE
+            uint64_t t0 = nowUs();
+#endif
             if (ensureDspSessionOnCurrentThreadLocked(context)) {
                 ret = functions->execute_command_group_profile(groupDev.first, groupDev.second, commandCount,
                                                                syncGroupFd,
@@ -1008,6 +1046,18 @@ void HexagonRuntime::flushCommand() const {
             } else {
                 ret = -1;
             }
+#ifdef MNN_GPU_TIME_PROFILE
+            uint64_t dt = nowUs() - t0;
+            gProfileExecuteUs += dt;
+            gProfileExecuteCalls++;
+            if (commandCount > 0) {
+                gProfileExecuteCmdUs += dt;
+                gProfileExecuteCmdCalls++;
+            } else {
+                gProfileExecuteSyncUs += dt;
+                gProfileExecuteSyncCalls++;
+            }
+#endif
         }
         if (ret != 0) {
             MNN_ERROR("[Hexagon] execute_command_group_profile failed with code %d\n", ret);
@@ -1293,10 +1343,28 @@ HexagonRuntime::~HexagonRuntime() {
                   mProfileDirtyCommandCount,
                   mProfileCommandCount - mProfileDirtyCommandCount,
                   mProfileCopiedCommandCount);
+        MNN_PRINT("RPC power_acquire: calls=%d, total=%f ms; power_release: calls=%d, total=%f ms\n",
+                  gProfilePowerAcquireCalls.load(), gProfilePowerAcquireUs.load() / 1000.0f,
+                  gProfilePowerReleaseCalls.load(), gProfilePowerReleaseUs.load() / 1000.0f);
+        MNN_PRINT("RPC execute_command_group: calls=%d, total=%f ms (includes DSP execution)\n",
+                  gProfileExecuteCalls.load(), gProfileExecuteUs.load() / 1000.0f);
+        MNN_PRINT("RPC execute cmd-flush: calls=%d, total=%f ms, avg=%f ms\n",
+                  gProfileExecuteCmdCalls.load(), gProfileExecuteCmdUs.load() / 1000.0f,
+                  gProfileExecuteCmdCalls.load() ? (double)gProfileExecuteCmdUs.load() / gProfileExecuteCmdCalls.load() / 1000.0 : 0.0);
+        MNN_PRINT("RPC execute sync-only: calls=%d, total=%f ms, avg=%f ms\n",
+                  gProfileExecuteSyncCalls.load(), gProfileExecuteSyncUs.load() / 1000.0f,
+                  gProfileExecuteSyncCalls.load() ? (double)gProfileExecuteSyncUs.load() / gProfileExecuteSyncCalls.load() / 1000.0 : 0.0);
         for (int i = 0; i < 256; i++) {
             if (profile_data[i] > 0) {
                 MNN_PRINT("DSPOpType %s (%d): %f ms\n", getDSPOpName(i), i, profile_data[i] / 1000.0f);
             }
+        }
+        int profiledFlushes = gProfileExecuteCalls.load();
+        if (profiledFlushes > 0) {
+            MNN_PRINT("DSP flush avg over %d flushes: init=%f ms, group_map=%f ms, sync_in=%f ms, cmd_loop=%f ms, sync_out=%f ms, destroy=%f ms\n",
+                      profiledFlushes, profile_data[250] / 1000.0f / profiledFlushes, profile_data[251] / 1000.0f / profiledFlushes,
+                      profile_data[252] / 1000.0f / profiledFlushes, profile_data[253] / 1000.0f / profiledFlushes,
+                      profile_data[254] / 1000.0f / profiledFlushes, profile_data[255] / 1000.0f / profiledFlushes);
         }
         static const char* copyNames[4] = {"HEXAGON_TO_HEXAGON", "HEXAGON_TO_CPU", "CPU_TO_HEXAGON", "CPU_TO_CPU"};
         uint64_t totalCopyUs = 0;

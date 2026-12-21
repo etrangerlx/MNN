@@ -972,6 +972,12 @@ private:
     bool mAcquired = false;
 };
 
+// Flush phase timing accumulated across profiled flushes; slots 250..255 are written to the
+// profile buffer by htp_ops_execute_command_group_profile (names on the host: getDSPOpName).
+// The destroy phase (slot 255) lags one flush: profile writes must happen before destroy.
+static unsigned long long g_flush_phase_us[6] = {0, 0, 0, 0, 0, 0};
+static unsigned long long g_flush_prev_destroy_us = 0;
+
 AEEResult htp_ops_execute_command_group(remote_handle64 handle, int32 groupFd, int32 groupOffset, int32 count, int32 syncGroupFd, int32 syncGroupOffset, int32 syncGroupSize) {
     if (handle == 0 || handle == (remote_handle64)-1) {
         return AEE_EBADSTATE;
@@ -1018,6 +1024,7 @@ AEEResult htp_ops_execute_command_group(remote_handle64 handle, int32 groupFd, i
 }
 
 AEEResult htp_ops_execute_command_group_profile(remote_handle64 handle, int32 groupFd, int32 groupOffset, int32 count, int32 syncGroupFd, int32 syncGroupOffset, int32 syncGroupSize, int32 profileFd, int32 profileOffset, int32 profileSize) {
+    unsigned long long t0 = HAP_perf_get_time_us();
     if (handle == 0 || handle == (remote_handle64)-1) {
         return AEE_EBADSTATE;
     }
@@ -1029,6 +1036,7 @@ AEEResult htp_ops_execute_command_group_profile(remote_handle64 handle, int32 gr
     if (mmap_manager == nullptr) {
         return -1;
     }
+    unsigned long long t1 = HAP_perf_get_time_us();
 
     void* group_base = NULL;
     if ((group_base = mmap_manager_get_map_local(mmap_manager, groupFd)) == NULL) {
@@ -1039,12 +1047,14 @@ AEEResult htp_ops_execute_command_group_profile(remote_handle64 handle, int32 gr
 
     int group_size = 8 + count * kCommandEntrySize * (int)sizeof(int);
     qurt_mem_cache_clean((qurt_addr_t)group_ptr, group_size, QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
+    unsigned long long t2 = HAP_perf_get_time_us();
 
     int* commands = (int*)(group_ptr + 8);
 
     if (syncGroupFd >= 0 && syncGroupSize > 0) {
         sync_group_tensors(mmap_manager, syncGroupFd, syncGroupOffset, syncGroupSize, true);
     }
+    unsigned long long t3 = HAP_perf_get_time_us();
 
     int* profile = NULL;
     if (profileFd >= 0) {
@@ -1062,16 +1072,28 @@ AEEResult htp_ops_execute_command_group_profile(remote_handle64 handle, int32 gr
                                      command_size(commands, i), command_is_dirty(commands, i), profile);
         if (ret != 0) break;
     }
+    unsigned long long t4 = HAP_perf_get_time_us();
 
     if (syncGroupFd >= 0 && syncGroupSize > 0) {
         sync_group_tensors(mmap_manager, syncGroupFd, syncGroupOffset, syncGroupSize, false);
     }
+    unsigned long long t5 = HAP_perf_get_time_us();
 
     if (profile != NULL) {
+        g_flush_phase_us[0] += t1 - t0;
+        g_flush_phase_us[1] += t2 - t1;
+        g_flush_phase_us[2] += t3 - t2;
+        g_flush_phase_us[3] += t4 - t3;
+        g_flush_phase_us[4] += t5 - t4;
+        g_flush_phase_us[5] += g_flush_prev_destroy_us;
+        for (int i = 0; i <= 5; i++) {
+            profile[250 + i] = (int)g_flush_phase_us[i];
+        }
         qurt_mem_cache_clean((qurt_addr_t)profile, profileSize, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
     }
 
     mmap_manager_destroy_local(mmap_manager);
+    g_flush_prev_destroy_us = HAP_perf_get_time_us() - t5;
     return ret;
 }
 

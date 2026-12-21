@@ -169,6 +169,19 @@ inline const char* getDSPOpName(int type) {
             return "LA_OUT_STORE_US";
         case 243:
             return "LA_HEAD_TOTAL_US";
+        // Per-flush phases inside htp_ops_execute_command_group_profile (see execute_command.cc).
+        case 250:
+            return "FLUSH_MMAP_INIT_US";
+        case 251:
+            return "FLUSH_GROUP_MAP_US";
+        case 252:
+            return "FLUSH_SYNC_IN_US";
+        case 253:
+            return "FLUSH_CMD_LOOP_US";
+        case 254:
+            return "FLUSH_SYNC_OUT_US";
+        case 255:
+            return "FLUSH_DESTROY_US";
         default: return "UNKNOWN_DSP_OP";
     }
 }
