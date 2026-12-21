@@ -5,6 +5,8 @@
 //
 //
 
+#include <cstdlib>
+
 #include "generate.hpp"
 
 using namespace MNN::Express;
@@ -178,6 +180,18 @@ void MtpGeneration::generate(GenerationParams& param) {
     // speculative number of times
     int spl_count = 0;
 
+    // Per-phase decode timing, enabled by MNN_MTP_PHASE_TIME=1. Hexagon batches ops into a
+    // command group flushed synchronously only on readback, so DSP time lands in "drain".
+    static const bool phaseTime = std::getenv("MNN_MTP_PHASE_TIME") != nullptr;
+    struct PhaseAcc {
+        int64_t enqUs = 0, drainUs = 0;
+        long rounds = 0;
+    };
+    PhaseAcc verifyPhase[2], mtpPhase[2];
+    int64_t roundUs = 0;
+    long phaseRounds = 0;
+    MNN::Timer _phase;
+
     while (len < max_token) {
         if(mContext->status == LlmStatus::USER_CANCEL || mContext->status == LlmStatus::INTERNAL_ERROR) {
             break;
@@ -218,8 +232,16 @@ void MtpGeneration::generate(GenerationParams& param) {
 
             AUTOTIME;
             // do draft token parallel verify
+            const int verifyArea = drafts.size() > 2 ? 1 : (int)drafts.size() - 1;
+            if (phaseTime) {
+                _phase.reset();
+            }
             auto outputs = mLlm->forwardVec(drafts);
             mLlm->mMeta->spec_block = 0;
+            if (phaseTime) {
+                verifyPhase[verifyArea].enqUs += _phase.durationInUs();
+                _phase.reset();
+            }
             if(outputs.empty()) {
                 break;
             }
@@ -230,10 +252,18 @@ void MtpGeneration::generate(GenerationParams& param) {
 
             // verify draft token whether be accepted
             int i_dft = draftVerify(logits, drafts, stop);
+            if (phaseTime) {
+                verifyPhase[verifyArea].drainUs += _phase.durationInUs();
+                verifyPhase[verifyArea].rounds++;
+            }
 
             // MTP Draft Generate
             {
                 AUTOTIME;
+                const int mtpArea = i_dft > 2 ? 1 : i_dft - 1;
+                if (phaseTime) {
+                    _phase.reset();
+                }
                 std::vector<int> currentIds;
                 for(int i = 1; i < i_dft; i++) {
                     currentIds.push_back(drafts[i]);
@@ -241,6 +271,10 @@ void MtpGeneration::generate(GenerationParams& param) {
                 currentIds.push_back(mContext->current_token);
                 auto prev_hidden_states = outputs[1];
                 auto mtpDraft = mtpForward(currentIds, prev_hidden_states);
+                if (phaseTime) {
+                    mtpPhase[mtpArea].enqUs += _phase.durationInUs();
+                    _phase.reset();
+                }
                 // Rejected drafts were never fed to the MTP head, so its cache only
                 // holds committed tokens and needs no rollback.
 
@@ -254,6 +288,11 @@ void MtpGeneration::generate(GenerationParams& param) {
                     mtp_draft[0] = mLlm->sample(mtpDraft[0], last_offset, sample_size);
                     nDraft = mtp_draft[0] >= 0 ? 1 : 0;
                 }
+                if (phaseTime) {
+                    mtpPhase[mtpArea].drainUs += _phase.durationInUs();
+                    mtpPhase[mtpArea].rounds++;
+                    phaseRounds++;
+                }
                 
             }
             // clear dirty kv-cache
@@ -265,6 +304,7 @@ void MtpGeneration::generate(GenerationParams& param) {
             
             // count time cost
             mContext->decode_us += _t.durationInUs();
+            roundUs += _t.durationInUs();
 
             // add all accept tokens to string
             {
@@ -299,6 +339,20 @@ void MtpGeneration::generate(GenerationParams& param) {
                 }
                 break;
             }
+        }
+    }
+    if (phaseTime && phaseRounds > 0) {
+        const double rounds = (double)phaseRounds;
+        MNN_PRINT("\n[MTP-PHASE] rounds=%ld, tokens/round=%.2f, round_avg=%.3f ms\n",
+                  phaseRounds, (double)len / phaseRounds, roundUs / 1000.0 / rounds);
+        for (int a = 0; a < 2; ++a) {
+            const double vr = verifyPhase[a].rounds > 0 ? (double)verifyPhase[a].rounds : 1.0;
+            const double mr = mtpPhase[a].rounds > 0 ? (double)mtpPhase[a].rounds : 1.0;
+            MNN_PRINT("[MTP-PHASE] area=%d verify rounds=%ld enq=%.3f ms drain=%.3f ms | mtp rounds=%ld enq=%.3f ms drain=%.3f ms\n",
+                      a + 1, verifyPhase[a].rounds,
+                      verifyPhase[a].enqUs / 1000.0 / vr, verifyPhase[a].drainUs / 1000.0 / vr,
+                      mtpPhase[a].rounds,
+                      mtpPhase[a].enqUs / 1000.0 / mr, mtpPhase[a].drainUs / 1000.0 / mr);
         }
     }
     if(len >= max_token) {
