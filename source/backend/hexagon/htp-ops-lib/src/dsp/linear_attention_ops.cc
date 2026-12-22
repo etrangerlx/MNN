@@ -1981,9 +1981,108 @@ static void la_microbench(void) {
 }
 #endif
 
+// Speculative-verify snapshot (host HexagonLinearAttention). Copy the pre-block conv / recurrent state and
+// permute the block's token-major qkv / gate / beta into per-token slices, all inside this command and before
+// any state mutation, so the host never has to flush mid-forward to capture them. snaps[0..4] = qkvSnap,
+// gateSnap, betaSnap, convSnap, rnnSnap (STATIC device buffers written here). Only valid for gated_delta.
+// libc memcpy on Hexagon is scalar; bulk copies need 128B HVX vectors over the worker pool.
+typedef struct {
+  uint8_t* dst;
+  const uint8_t* src;
+  size_t bytes;
+  size_t grain;
+  unsigned int task_id;
+  worker_synctoken_t sync_ctx;
+} LaCopyTaskState;
+
+static void la_copy_hvx(uint8_t* dst, const uint8_t* src, size_t bytes) {
+  size_t offset = 0;
+  const size_t vecBytes = 128;
+  if (bytes >= 4096) {  // stream the source instead of one DDR miss per vector
+    const size_t lines = bytes / vecBytes < 65535 ? bytes / vecBytes : 65535;
+    l2fetch(src, vecBytes, vecBytes, (uint32_t) lines, 0);
+  }
+  for (; offset + vecBytes <= bytes; offset += vecBytes) {
+    vmemu((HVX_Vector*)(dst + offset)) = vmemu((const HVX_Vector*)(src + offset));
+  }
+  if (offset < bytes) {
+    memcpy(dst + offset, src + offset, bytes - offset);
+  }
+}
+
+static void la_copy_worker(void* data, int worker_id) {
+  (void)worker_id;
+  LaCopyTaskState* state = (LaCopyTaskState*)data;
+  while (true) {
+    const size_t taskId = (size_t)worker_pool_atomic_inc_return(&(state->task_id)) - 1;
+    const size_t begin = taskId * state->grain;
+    if (begin >= state->bytes) {
+      break;
+    }
+    size_t end = begin + state->grain;
+    if (end > state->bytes) {
+      end = state->bytes;
+    }
+    la_copy_hvx(state->dst + begin, state->src + begin, end - begin);
+  }
+  worker_pool_synctoken_jobdone(&(state->sync_ctx));
+}
+
+static void la_copy_parallel(uint8_t* dst, const uint8_t* src, size_t bytes) {
+  int nTasks = (int)g_max_num_workers;
+  const size_t minBytesPerTask = 8192;
+  const size_t bySize = (bytes + minBytesPerTask - 1) / minBytesPerTask;
+  if (bytes < 16384 || nTasks <= 1 || (size_t)nTasks > bySize) {
+    nTasks = 1;
+  }
+  if (nTasks <= 1) {
+    la_copy_hvx(dst, src, bytes);
+    return;
+  }
+  LaCopyTaskState state = {};
+  state.dst = dst;
+  state.src = src;
+  state.bytes = bytes;
+  state.grain = ((bytes + (size_t)nTasks - 1) / (size_t)nTasks + 127) & ~(size_t)127;
+  state.task_id = 0;
+
+  worker_pool_job_t job;
+  job.fptr = la_copy_worker;
+  job.dptr = &state;
+  worker_pool_synctoken_init(&(state.sync_ctx), nTasks);
+  for (int i = 0; i < nTasks; ++i) {
+    worker_pool_submit(NULL, job);
+  }
+  worker_pool_synctoken_wait(&(state.sync_ctx));
+}
+
+static void la_snapshot(const DSPLinearAttnParam *p, const uint8_t *qkv, const uint8_t *in1, const uint8_t *in2,
+                        const uint8_t *conv_state, const uint8_t *rnn_state, uint8_t *const *snaps) {
+  const int L      = p->seqLen;
+  const int blocks = p->convDim / 64;
+  const int S      = p->kernelSize - 1;
+  const int gb     = (p->numVHeads + 63) / 64;
+  la_copy_parallel(snaps[3], conv_state, (size_t) blocks * S * 64 * sizeof(float));
+  la_copy_parallel(snaps[4], rnn_state, (size_t) p->numVHeads * p->headKDim * p->headVDim * sizeof(float));
+  // [blocks][L][64] fp16 -> [L][blocks][64]. Rows are whole 128 B vectors, so this is a block permute (one
+  // memcpy per vector), not an element transpose; replaying token t is then the contiguous slice
+  // [t * nblocks * 128, (t + 1) * nblocks * 128) the L=1 kernel indexes.
+  const size_t blk = 64 * sizeof(__fp16);
+  for (int t = 0; t < L; ++t) {
+    for (int cb = 0; cb < blocks; ++cb) {
+      ::memcpy(snaps[0] + ((size_t) t * blocks + cb) * blk, qkv + ((size_t) cb * L + t) * blk, blk);
+    }
+    for (int cb = 0; cb < gb; ++cb) {
+      ::memcpy(snaps[1] + ((size_t) t * gb + cb) * blk, in1 + ((size_t) cb * L + t) * blk, blk);
+      ::memcpy(snaps[2] + ((size_t) t * gb + cb) * blk, in2 + ((size_t) cb * L + t) * blk, blk);
+    }
+  }
+}
+
 AEEResult htp_ops_linear_attention(const DSPLinearAttnParam *p, const uint8_t *qkv, const uint8_t *in1,
                                    const uint8_t *in2, const uint8_t *conv_w, const uint8_t *gate_const, uint8_t *out,
-                                   uint8_t *conv_state, uint8_t *rnn_state, uint8_t *conv_out) {
+                                   uint8_t *conv_state, uint8_t *rnn_state, uint8_t *conv_out,
+                                   uint8_t *const *snaps) {
   if (p == NULL || qkv == NULL || conv_w == NULL || out == NULL || conv_state == NULL || p->seqLen <= 0 ||
       p->kernelSize < 1 || p->kernelSize > LA_MAX_K || (p->convDim % 64) != 0) {
     return AEE_EBADPARM;
@@ -1998,6 +2097,9 @@ AEEResult htp_ops_linear_attention(const DSPLinearAttnParam *p, const uint8_t *q
     }
   } else if (p->type != DSP_LINEAR_ATTN_SHORT_CONV || (p->convDim % 192) != 0) {
     return AEE_EBADPARM;
+  }
+  if (snaps != NULL && gdr) {
+    la_snapshot(p, qkv, in1, in2, conv_state, rnn_state, snaps);
   }
   la_args_t a = { p,
                   (const __fp16 *) qkv,

@@ -75,7 +75,18 @@ public:
     MemChunk allocCommandSlot(int size) const;
     void freeCommandSlot(const MemChunk& chunk) const;
     bool pushCommand(const MemChunk& cmdChunk, int cmdSize, bool needCopy, bool dirty) const;
+    // Flush call-site tags, dumped by the MNN_GPU_TIME_PROFILE runtime summary.
+    enum FlushSite {
+        FLUSH_LA_SNAPSHOT,
+        FLUSH_MEMOBJ_DTOR,
+        FLUSH_COPY_BUFFER,
+        FLUSH_GROUP_FULL,
+        FLUSH_ON_SYNC,
+        FLUSH_CLEAR_BUFFER,
+        FLUSH_SITE_NUM
+    };
     void flushCommand() const;
+    void flushCommand(int site) const;
     void markHostInput(int fd, int offset, int size) const;
     void markHostOutput(int fd, int offset, int size) const;
     void markHexagonOutput(int fd, int offset, int size) const;

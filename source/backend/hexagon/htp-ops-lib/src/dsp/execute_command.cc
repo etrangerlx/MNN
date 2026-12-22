@@ -135,7 +135,8 @@ extern "C" AEEResult htp_ops_gated_rms_norm(const DSPGatedRMSNormParam *p, const
                                             const uint8_t *gamma, const uint8_t *beta, uint8_t *out);
 extern "C" AEEResult htp_ops_linear_attention(const DSPLinearAttnParam *p, const uint8_t *qkv, const uint8_t *in1,
                                               const uint8_t *in2, const uint8_t *conv_w, const uint8_t *gate_const,
-                                              uint8_t *out, uint8_t *conv_state, uint8_t *rnn_state, uint8_t *conv_out);
+                                              uint8_t *out, uint8_t *conv_state, uint8_t *rnn_state, uint8_t *conv_out,
+                                              uint8_t *const *snaps);
 extern AEEResult htp_ops_topkv2_k1_fp16(uint8_t* values, uint8_t* indices, uint8_t* input, int32 rowSize, int32 rows);
 extern AEEResult htp_ops_softmax(uint8_t* dst, const uint8_t* src, int32 outside, int32 channel, int32 inside, int32 bytes);
 extern AEEResult htp_ops_reduction(uint8_t* dst, const uint8_t* src, int32 outside, int32 reduce, int32 inside, int32 type, int32 bytes);
@@ -416,15 +417,19 @@ int htp_execute_command(MmapManager* mmap_manager, const DSPCOMMAND::Command* co
         }
         case DSP_OP_LINEAR_ATTN:
           {
-            if (inputs->size() != 5 || outputs->size() != 4 || params == nullptr ||
+            // 4 outputs: plain run. 9 outputs: out[4..8] are the speculative-verify snapshots
+            // (qkvSnap, gateSnap, betaSnap, convSnap, rnnSnap), written by the kernel at entry.
+            const size_t nOut = outputs->size();
+            if (inputs->size() != 5 || (nOut != 4 && nOut != 9) || params == nullptr ||
                 params->size() * sizeof(int32_t) != sizeof(DSPLinearAttnParam)) {
               ret = AEE_EBADPARM;
               break;
             }
             const uint8_t *const *in  = (const uint8_t *const *) mapped_ptrs;
             uint8_t             **out = mapped_ptrs + inputs->size();
+            uint8_t *const       *snaps = nOut == 9 ? out + 4 : nullptr;
             ret = htp_ops_linear_attention((const DSPLinearAttnParam *) intParams, in[0], in[1], in[2], in[3], in[4],
-                                           out[0], out[1], out[2], out[3]);
+                                           out[0], out[1], out[2], out[3], snaps);
             break;
           }
         case DSP_OP_GATED_RMS_NORM:

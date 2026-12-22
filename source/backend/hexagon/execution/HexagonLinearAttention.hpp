@@ -62,6 +62,10 @@ private:
     std::vector<float> mGateConstHost; // [coef[Hv], bias[Hv]] when gate_fold
     std::shared_ptr<State> mState;
     std::vector<HexagonCommand> mZeroCmd;
+    // Prebuilt second main command with the 5 snapshot outputs (out[4..8]); the DSP writes the
+    // snapshots at command entry, so verify rounds never need a mid-forward flush.
+    HexagonCommand mCmdSnap;
+    bool mSnapCmd = false;
     std::shared_ptr<Tensor> mWorkspace;
     KVMeta* mMeta = nullptr;
 };

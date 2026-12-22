@@ -11,6 +11,7 @@
 
 #include "HexagonLinearAttention.hpp"
 
+#include <cstdlib>
 #include <cstring>
 
 #include "backend/hexagon/backend/HexagonBackend.hpp"
@@ -192,41 +193,10 @@ ErrorCode HexagonLinearAttention::onBuildCmd(const std::vector<Tensor*>& inputs,
                               {}, {state});
     }
 
-    mWorkspace.reset();
-    if (gdr) {
-        const size_t bytes = (size_t)L * mParam.convDim * sizeof(float) +
-                             (size_t)DSP_LINEAR_ATTN_MAX_WORKERS * DSP_LINEAR_ATTN_SCRATCH_BYTES;
-        mWorkspace.reset(Tensor::createDevice<int8_t>({(int)bytes}));
-        if (!backend()->onAcquireBuffer(mWorkspace.get(), Backend::DYNAMIC)) {
-            mWorkspace.reset();
-            return OUT_OF_MEMORY;
-        }
-    }
-    const std::pair<int, int> none = {-1, 0};
-    std::vector<std::pair<int, int>> inputFds = {
-        HexagonBackend::getDevicePtr(inputs[0]),
-        gdr ? HexagonBackend::getDevicePtr(inputs[1]) : none,
-        gdr ? HexagonBackend::getDevicePtr(inputs[2]) : none,
-        HexagonBackend::getDevicePtr(inputs[3]),
-        mState->gateConst ? HexagonBackend::getDevicePtr(mState->gateConst.get()) : none,
-    };
-    std::vector<std::pair<int, int>> outputFds = {
-        HexagonBackend::getDevicePtr(outputs[0]),
-        HexagonBackend::getDevicePtr(mState->convState.get()),
-        gdr ? HexagonBackend::getDevicePtr(mState->rnnState.get()) : none,
-        gdr ? HexagonBackend::getDevicePtr(mWorkspace.get()) : none,
-    };
-    std::vector<Tensor*> cmdInputs = {inputs[0], gdr ? inputs[1] : nullptr, gdr ? inputs[2] : nullptr, inputs[3],
-                                      mState->gateConst.get()};
-    std::vector<Tensor*> cmdOutputs = {outputs[0], mState->convState.get(), mState->rnnState.get(), mWorkspace.get()};
-    dst.emplace_back();
-    dst.back().build(hexBackend, DSP_OP_LINEAR_ATTN, &mParam, sizeof(mParam), inputFds, outputFds, cmdInputs,
-                     cmdOutputs);
-    if (mWorkspace) {
-        backend()->onReleaseBuffer(mWorkspace.get(), Backend::DYNAMIC);
-    }
     // Speculative-verify snapshots for gated delta rule. Sized by the verify block length and kept
-    // across rounds: the rollback call itself arrives with spec_block == 0.
+    // across rounds: the rollback call itself arrives with spec_block == 0. Allocated before the
+    // commands below so both can reference the snapshot buffers.
+    mSnapCmd = false;
     if (mMeta != nullptr && mMeta->spec_block > 0 && gdr) {
         const int specLen = (int)mMeta->spec_block;
         const size_t convStateBytes = (size_t)blocks * (mParam.kernelSize - 1) * 64 * sizeof(float);
@@ -260,22 +230,61 @@ ErrorCode HexagonLinearAttention::onBuildCmd(const std::vector<Tensor*>& inputs,
             mState->snapLen = 0;
             return OUT_OF_MEMORY;
         }
+        mSnapCmd = true;
     }
-    return NO_ERROR;
-}
 
-// qkv/gate/beta arrive as [channel-block][L][64] fp16; the snapshot transposes them to
-// [L][channel-block][64] so that replaying token t is one contiguous slice (the L=1 kernel
-// indexes exactly that layout).
-static void _snapshotTokens(void* dst, const void* src, int nblocks, int L) {
-    char* d = (char*)dst;
-    const char* s = (const char*)src;
-    const size_t blk = 64 * 2; // one 64-channel fp16 vector
-    for (int t = 0; t < L; ++t) {
-        for (int cb = 0; cb < nblocks; ++cb) {
-            ::memcpy(d + ((size_t)t * nblocks + cb) * blk, s + ((size_t)cb * L + t) * blk, blk);
+    mWorkspace.reset();
+    if (gdr) {
+        const size_t bytes = (size_t)L * mParam.convDim * sizeof(float) +
+                             (size_t)DSP_LINEAR_ATTN_MAX_WORKERS * DSP_LINEAR_ATTN_SCRATCH_BYTES;
+        mWorkspace.reset(Tensor::createDevice<int8_t>({(int)bytes}));
+        if (!backend()->onAcquireBuffer(mWorkspace.get(), Backend::DYNAMIC)) {
+            mWorkspace.reset();
+            return OUT_OF_MEMORY;
         }
     }
+    const std::pair<int, int> none = {-1, 0};
+    std::vector<std::pair<int, int>> inputFds = {
+        HexagonBackend::getDevicePtr(inputs[0]),
+        gdr ? HexagonBackend::getDevicePtr(inputs[1]) : none,
+        gdr ? HexagonBackend::getDevicePtr(inputs[2]) : none,
+        HexagonBackend::getDevicePtr(inputs[3]),
+        mState->gateConst ? HexagonBackend::getDevicePtr(mState->gateConst.get()) : none,
+    };
+    std::vector<std::pair<int, int>> outputFds = {
+        HexagonBackend::getDevicePtr(outputs[0]),
+        HexagonBackend::getDevicePtr(mState->convState.get()),
+        gdr ? HexagonBackend::getDevicePtr(mState->rnnState.get()) : none,
+        gdr ? HexagonBackend::getDevicePtr(mWorkspace.get()) : none,
+    };
+    std::vector<Tensor*> cmdInputs = {inputs[0], gdr ? inputs[1] : nullptr, gdr ? inputs[2] : nullptr, inputs[3],
+                                      mState->gateConst.get()};
+    std::vector<Tensor*> cmdOutputs = {outputs[0], mState->convState.get(), mState->rnnState.get(), mWorkspace.get()};
+    dst.emplace_back();
+    dst.back().build(hexBackend, DSP_OP_LINEAR_ATTN, &mParam, sizeof(mParam), inputFds, outputFds, cmdInputs,
+                     cmdOutputs);
+    if (mSnapCmd) {
+        // Same command with the 5 snapshot outputs appended (order must match the DSP snaps[]
+        // indexing: qkvSnap, gateSnap, betaSnap, convSnap, rnnSnap). The kernel copies the
+        // pre-block state and permutes the inputs at entry, replacing the old host-side snapshot
+        // that needed a mid-forward flush.
+        auto snapFds = outputFds;
+        for (auto t : {mState->qkvSnap.get(), mState->gateSnap.get(), mState->betaSnap.get(),
+                       mState->convSnap.get(), mState->rnnSnap.get()}) {
+            snapFds.push_back(HexagonBackend::getDevicePtr(t));
+        }
+        auto snapOutputs = cmdOutputs;
+        for (auto t : {mState->qkvSnap.get(), mState->gateSnap.get(), mState->betaSnap.get(),
+                       mState->convSnap.get(), mState->rnnSnap.get()}) {
+            snapOutputs.push_back(t);
+        }
+        mCmdSnap.build(hexBackend, DSP_OP_LINEAR_ATTN, &mParam, sizeof(mParam), inputFds, snapFds, cmdInputs,
+                       snapOutputs);
+    }
+    if (mWorkspace) {
+        backend()->onReleaseBuffer(mWorkspace.get(), Backend::DYNAMIC);
+    }
+    return NO_ERROR;
 }
 
 ErrorCode HexagonLinearAttention::specRollback(HexagonBackend* hexBackend, const std::vector<Tensor*>& inputs,
@@ -289,14 +298,18 @@ ErrorCode HexagonLinearAttention::specRollback(HexagonBackend* hexBackend, const
     // replay is the same seqLen=1 DSP command the AR decode path uses, so the resulting state
     // matches AR bit-for-bit. The replayed outputs are scratch and get overwritten by the
     // current call's main command (queued afterwards, executed in order).
-    const size_t convBytes = (size_t)(mParam.convDim / 64) * (mParam.kernelSize - 1) * 64 * sizeof(float);
-    const size_t rnnBytes = (size_t)mParam.numVHeads * mParam.headKDim * mParam.headVDim * sizeof(float);
-    ::memcpy(HexagonBackend::getPtr(state->convState.get()), HexagonBackend::getPtr(state->convSnap.get()),
-             convBytes);
-    ::memcpy(HexagonBackend::getPtr(state->rnnState.get()), HexagonBackend::getPtr(state->rnnSnap.get()),
-             rnnBytes);
-    hexBackend->markHostInput(state->convState.get());
-    hexBackend->markHostInput(state->rnnState.get());
+    // The snapshots are DSP-written device buffers, so the restore is two contiguous device copies
+    // (convert type 2), queued before the replays: in-order execution makes them visible to it.
+    for (const auto& s : {std::pair<Tensor*, Tensor*>{state->convSnap.get(), state->convState.get()},
+                          {state->rnnSnap.get(), state->rnnState.get()}}) {
+        int params[] = {1, 1, (int)s.second->elementSize(), 1, 2}; // batch, area, bytes, 1-byte elems, copy
+        HexagonCommand cmd;
+        cmd.build(hexBackend, DSP_OP_TENSOR_CONVERT, params, sizeof(params),
+                  {HexagonBackend::getDevicePtr(s.first)}, {HexagonBackend::getDevicePtr(s.second)});
+        if (cmd.execute() != 0) {
+            return OUT_OF_MEMORY;
+        }
+    }
     const size_t qkvTokBytes = (size_t)(mParam.convDim / 64) * 64 * 2;
     const size_t gateTokBytes = (size_t)((mParam.numVHeads + 63) / 64) * 64 * 2;
     const auto qkvDev = HexagonBackend::getDevicePtr(state->qkvSnap.get());
@@ -339,7 +352,11 @@ ErrorCode HexagonLinearAttention::onExecute(const std::vector<Tensor*>& inputs, 
         return NOT_SUPPORT;
     }
     const int L = inputs.empty() ? 0 : (int)inputs[0]->length(0);
-    if (mMeta != nullptr && mMeta->remove > 0 && (mMeta->previous != mMeta->remove || mMeta->n_reserve > 0)) {
+    // Profiling A/B only: MNN_HEXAGON_NO_LROLLBACK=1 skips the rollback branch entirely (state
+    // corrupts after the first rejection). Pure timing experiment; never ship.
+    static const bool noLRollback = std::getenv("MNN_HEXAGON_NO_LROLLBACK") != nullptr;
+    if (mMeta != nullptr && mMeta->remove > 0 && (mMeta->previous != mMeta->remove || mMeta->n_reserve > 0) &&
+        !noLRollback) {
         // Partial erase after a speculative verify: roll back to the pre-block snapshot. The
         // recurrent state folds every past token, so anything else is refused.
         const bool partialErase = (mMeta->previous != mMeta->remove) && (mMeta->n_reserve == 0);
@@ -366,36 +383,18 @@ ErrorCode HexagonLinearAttention::onExecute(const std::vector<Tensor*>& inputs, 
         mState->needZero = false;
         mState->snapLen = 0;
     }
-    // Capture the verify block's inputs and pre-block state before the DSP mutates them, so a
-    // later rejection can roll back. Skipped on full reset (the state is zeroed anyway).
-    auto* hexBackend = static_cast<HexagonBackend*>(backend());
-    if (mParam.type == DSP_LINEAR_ATTN_GATED_DELTA && mMeta != nullptr && mMeta->spec_block > 0 &&
-        (int)mMeta->spec_block == L && mMeta->previous != mMeta->remove && mState->qkvSnap != nullptr &&
+    // Route verify blocks to the prebuilt snapshot command: the DSP copies the pre-block state and
+    // permutes the block's inputs into the snapshot buffers at command entry (before any mutation),
+    // so the old mid-forward flush plus host-side copy is gone. Skipped on full reset (the state is
+    // zeroed anyway, so such a block does not consume a rollback).
+    // Profiling A/B only: MNN_HEXAGON_NO_LSNAP=1 skips the snapshot (verify becomes fully async);
+    // rollback then restores stale state, so never use with rejected drafts.
+    static const bool noLSnap = std::getenv("MNN_HEXAGON_NO_LSNAP") != nullptr;
+    if (mSnapCmd && !noLSnap && mParam.type == DSP_LINEAR_ATTN_GATED_DELTA && mMeta != nullptr &&
+        mMeta->spec_block > 0 && (int)mMeta->spec_block == L && mMeta->previous != mMeta->remove &&
         inputs.size() > 2 && inputs[1] != nullptr && inputs[2] != nullptr) {
-        auto* state = mState.get();
-        // The block's qkv/gate/beta are produced by preceding ops whose commands are only queued
-        // (batched until the next flush), so their host buffers are stale here. Flush first to
-        // make the DSP-written inputs visible before snapshotting them for replay.
-        hexBackend->flushCommand();
-        const size_t convBytes = (size_t)(mParam.convDim / 64) * (mParam.kernelSize - 1) * 64 * sizeof(float);
-        const size_t rnnBytes = (size_t)mParam.numVHeads * mParam.headKDim * mParam.headVDim * sizeof(float);
-        _snapshotTokens(HexagonBackend::getPtr(state->qkvSnap.get()), HexagonBackend::getPtr(inputs[0]),
-                        mParam.convDim / 64, L);
-        const int gateBlocks = (mParam.numVHeads + 63) / 64;
-        _snapshotTokens(HexagonBackend::getPtr(state->gateSnap.get()), HexagonBackend::getPtr(inputs[1]), gateBlocks,
-                        L);
-        _snapshotTokens(HexagonBackend::getPtr(state->betaSnap.get()), HexagonBackend::getPtr(inputs[2]), gateBlocks,
-                        L);
-        ::memcpy(HexagonBackend::getPtr(state->convSnap.get()), HexagonBackend::getPtr(state->convState.get()),
-                 convBytes);
-        ::memcpy(HexagonBackend::getPtr(state->rnnSnap.get()), HexagonBackend::getPtr(state->rnnState.get()),
-                 rnnBytes);
-        hexBackend->markHostInput(state->qkvSnap.get());
-        hexBackend->markHostInput(state->gateSnap.get());
-        hexBackend->markHostInput(state->betaSnap.get());
-        hexBackend->markHostInput(state->convSnap.get());
-        hexBackend->markHostInput(state->rnnSnap.get());
-        state->snapLen = L;
+        mState->snapLen = L;
+        return mCmdSnap.execute() != 0 ? OUT_OF_MEMORY : NO_ERROR;
     }
     return HexagonExecution::onExecute(inputs, outputs);
 }

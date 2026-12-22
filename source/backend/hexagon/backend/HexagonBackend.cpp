@@ -550,7 +550,7 @@ Backend::MemObj* HexagonBackend::onAcquire(const Tensor* tensor, StorageType sto
         virtual MemChunk chunk() override { return mChunk; }
         virtual ~HexagonMemObj() {
             if (mRuntime != nullptr) {
-                mRuntime->flushCommand();
+                mRuntime->flushCommand(HexagonRuntime::FLUSH_MEMOBJ_DTOR);
             }
             if (mGeneration && *mGeneration != mGenerationValue) {
                 return;
@@ -819,10 +819,10 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
 #define MNN_HEXAGON_RECORD_COPY_BUFFER() \
     do { mRuntime->recordCopyBuffer(profileDirection, profileBytes, copyTimer.durationInUs(), copyFlushUs); } while (0)
 #define MNN_HEXAGON_PROFILE_FLUSH_COMMAND() \
-    do { Timer flushTimer; flushCommand(); copyFlushUs += flushTimer.durationInUs(); } while (0)
+    do { Timer flushTimer; flushCommand(HexagonRuntime::FLUSH_COPY_BUFFER); copyFlushUs += flushTimer.durationInUs(); } while (0)
 #else
 #define MNN_HEXAGON_RECORD_COPY_BUFFER() do {} while (0)
-#define MNN_HEXAGON_PROFILE_FLUSH_COMMAND() flushCommand()
+#define MNN_HEXAGON_PROFILE_FLUSH_COMMAND() flushCommand(HexagonRuntime::FLUSH_COPY_BUFFER)
 #endif
     if (srcType == MNN_FORWARD_HEXAGON && dstType == MNN_FORWARD_HEXAGON) {
         auto srcDev = getDevicePtr(srcTensor);
@@ -935,7 +935,7 @@ void HexagonBackend::onCopyBuffer(const Tensor* srcTensor, const Tensor* dstTens
 
 int HexagonBackend::onSync(Tensor::MapType mtype, bool toCpu, const Tensor* dstTensor) {
     if (toCpu) {
-        flushCommand();
+        flushCommand(HexagonRuntime::FLUSH_ON_SYNC);
     }
     return 0;
 }
@@ -1040,5 +1040,12 @@ void HexagonBackend::flushCommand() const {
         markDynamicHostOutput();
     }
     mRuntime->flushCommand();
+}
+
+void HexagonBackend::flushCommand(int site) const {
+    if (!mAllOpSupport) {
+        markDynamicHostOutput();
+    }
+    mRuntime->flushCommand(site);
 }
 }

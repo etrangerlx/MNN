@@ -42,6 +42,9 @@ static std::atomic<uint64_t> gProfileExecuteCmdUs{0};
 static std::atomic<int> gProfileExecuteCmdCalls{0};
 static std::atomic<uint64_t> gProfileExecuteSyncUs{0};
 static std::atomic<int> gProfileExecuteSyncCalls{0};
+// Zero-init POD; only touched under MNN_GPU_TIME_PROFILE.
+static int gFlushSiteCalls[HexagonRuntime::FLUSH_SITE_NUM];
+static uint64_t gFlushSiteUs[HexagonRuntime::FLUSH_SITE_NUM];
 static uint64_t nowUs() {
     struct timespec ts;
     ::clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -877,7 +880,7 @@ bool HexagonRuntime::pushCommand(const MemChunk& cmdChunk, int cmdSize, bool nee
     }
     MNN_ASSERT(cmdSize <= MAX_MSG_SIZE);
     if (mCommandGroupCount >= gCommandGroupCapacity) {
-        flushCommand();
+        flushCommand(FLUSH_GROUP_FULL);
     }
     std::vector<HexagonBuffer*> commandWeights;
     // Only FP16 weights go to the lazy allocator (see HexagonConvolution::create), so for any
@@ -960,9 +963,22 @@ bool HexagonRuntime::pushCommand(const MemChunk& cmdChunk, int cmdSize, bool nee
     mCommandGroupCount++;
 
     if (mCommandGroupCount >= gCommandGroupCapacity) {
-        flushCommand();
+        flushCommand(FLUSH_GROUP_FULL);
     }
     return true;
+}
+
+void HexagonRuntime::flushCommand(int site) const {
+#ifdef MNN_GPU_TIME_PROFILE
+    if (site >= 0 && site < FLUSH_SITE_NUM) {
+        uint64_t t0 = nowUs();
+        flushCommand();
+        gFlushSiteCalls[site]++;
+        gFlushSiteUs[site] += nowUs() - t0;
+        return;
+    }
+#endif
+    flushCommand();
 }
 
 void HexagonRuntime::flushCommand() const {
@@ -1354,6 +1370,14 @@ HexagonRuntime::~HexagonRuntime() {
         MNN_PRINT("RPC execute sync-only: calls=%d, total=%f ms, avg=%f ms\n",
                   gProfileExecuteSyncCalls.load(), gProfileExecuteSyncUs.load() / 1000.0f,
                   gProfileExecuteSyncCalls.load() ? (double)gProfileExecuteSyncUs.load() / gProfileExecuteSyncCalls.load() / 1000.0 : 0.0);
+        const char* siteNames[] = {"la_snapshot", "memobj_dtor", "copy_buffer", "group_full", "on_sync",
+                                   "clear_buffer"};
+        for (int i = 0; i < FLUSH_SITE_NUM; i++) {
+            if (gFlushSiteCalls[i] > 0) {
+                MNN_PRINT("Flush site %s: calls=%d, total=%f ms, avg=%f ms\n", siteNames[i], gFlushSiteCalls[i],
+                          gFlushSiteUs[i] / 1000.0, (double)gFlushSiteUs[i] / gFlushSiteCalls[i] / 1000.0);
+            }
+        }
         for (int i = 0; i < 256; i++) {
             if (profile_data[i] > 0) {
                 MNN_PRINT("DSPOpType %s (%d): %f ms\n", getDSPOpName(i), i, profile_data[i] / 1000.0f);
